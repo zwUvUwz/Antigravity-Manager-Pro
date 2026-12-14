@@ -1196,6 +1196,8 @@ pub fn is_retired_or_non_chat_catalog_id(raw_id: &str) -> bool {
         || id.starts_with("gemini-3.6-")
         || id.starts_with("gemini-3.7-")
         || id.starts_with("gemini-flash-worker")
+        || id.starts_with("claude-sonnet-4-6")
+        || id.starts_with("claude-opus-4-6")
         || id.contains("-image")
         || id.ends_with("-tiered")
 }

@@ -922,7 +922,7 @@ export default function AsarBridgePanel() {
                             />
                             <span className="text-xs font-semibold text-gray-800 dark:text-gray-200">
                                 {t('proxy.asar.dual_track_label', {
-                                    defaultValue: 'Tự động tách luồng đa tài khoản (Claude 5.5 / 4.6 & Gemini Full / Basic)',
+                                    defaultValue: 'Tự động tách luồng đa tài khoản (Claude 5.5 & Gemini Full / Basic)',
                                 })}
                             </span>
                         </label>
@@ -1084,7 +1084,7 @@ export default function AsarBridgePanel() {
                         <p className="text-[11px] text-gray-500 dark:text-gray-400 pl-9">
                             {t('proxy.asar.fallback_desc', {
                                 defaultValue:
-                                    'Khi hết sạch nick có Carbon / Neon / Claude 5.5, tự chạy đỡ lượt đó qua Hydrogen / Claude 4.6 mà không làm tụt model trên IDE',
+                                    'Khi hết sạch nick có Carbon / Neon / Claude Opus 5.5, tự chạy đỡ lượt đó qua Hydrogen / Sonnet 5.5 mà không làm tụt model trên IDE',
                             })}
                         </p>
                         {telemetry?.cross_family_fallback_enabled !== false && (() => {
@@ -1151,7 +1151,7 @@ export default function AsarBridgePanel() {
                                         >
                                             <option value="">
                                                 {t('proxy.asar.gemini_fallback_auto', {
-                                                    defaultValue: 'Auto (Sonnet 5.5 → 4.6)',
+                                                    defaultValue: 'Auto (Claude Sonnet 5.5)',
                                                 })}
                                             </option>
                                             {claudeOptions.map((m) => (

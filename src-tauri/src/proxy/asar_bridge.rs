@@ -863,13 +863,7 @@ pub(crate) fn resolve_equivalent_fallback_model(target_model: &str) -> Option<St
         return Some(format!("gemini-4-hydrogen{}", suffix));
     }
     if lower.starts_with("claude-opus-5") {
-        return Some("claude-opus-4-6-thinking".to_string());
-    }
-    if lower == "claude-opus-4-6-thinking" {
-        return Some("claude-sonnet-4-6".to_string());
-    }
-    if lower.starts_with("claude-sonnet-5") {
-        return Some("claude-sonnet-4-6".to_string());
+        return Some("claude-sonnet-5-5-medium".to_string());
     }
     if lower.starts_with("gemini-pro-orchestrator") {
         return Some("gemini-4-hydrogen-high".to_string());
@@ -921,7 +915,7 @@ fn infer_gemini_tier_suffix(
 /// Multi-stage fallback selector:
 /// 1) Same-family equivalent downgrade (if `equivalent_enabled`),
 /// 2) Cross-family rescue (if `cross_family_enabled`): Claude/GPT-OSS -> Gemini Carbon -> Gemini Hydrogen,
-///    or interactive non-flash-lite Gemini -> Claude Sonnet 5.5 -> Claude Sonnet 4.6.
+///    or interactive non-flash-lite Gemini -> Claude Sonnet 5.5.
 #[cfg(test)]
 pub(crate) fn resolve_next_fallback_model(
     current_target: &str,
@@ -1009,9 +1003,6 @@ pub(crate) fn resolve_next_fallback_model_with_custom(
         }
         if !visited.contains("claude-sonnet-5-5-medium") {
             return Some("claude-sonnet-5-5-medium".to_string());
-        }
-        if !visited.contains("claude-sonnet-4-6") {
-            return Some("claude-sonnet-4-6".to_string());
         }
     }
 
@@ -4192,19 +4183,15 @@ mod tests {
         );
         assert_eq!(
             resolve_equivalent_fallback_model("claude-opus-5-5-high").as_deref(),
-            Some("claude-opus-4-6-thinking")
+            Some("claude-sonnet-5-5-medium")
         );
-        assert_eq!(
-            resolve_equivalent_fallback_model("claude-sonnet-5-5-medium").as_deref(),
-            Some("claude-sonnet-4-6")
-        );
+        assert!(resolve_equivalent_fallback_model("claude-sonnet-5-5-medium").is_none());
         assert_eq!(
             resolve_equivalent_fallback_model("gemini-pro-orchestrator-argon").as_deref(),
             Some("gemini-4-hydrogen-high")
         );
         // Already-basic models have no fallback.
         assert!(resolve_equivalent_fallback_model("gemini-4-hydrogen-medium").is_none());
-        assert!(resolve_equivalent_fallback_model("claude-sonnet-4-6").is_none());
         assert!(resolve_equivalent_fallback_model("gemini-3.8-flash-high").is_none());
     }
 
@@ -4239,28 +4226,28 @@ mod tests {
             }
         });
 
+        // Hop 1: claude-opus-5-5-high -> claude-sonnet-5-5-medium
         let mut visited = HashSet::new();
-        let mut current = "claude-sonnet-5-5-high".to_string();
+        let mut current = "claude-opus-5-5-high".to_string();
         visited.insert(current.to_ascii_lowercase());
 
-        // Hop 1: claude-sonnet-5-5-high -> claude-sonnet-4-6
         let hop1 = resolve_next_fallback_model(
             &current,
-            "claude-sonnet-5-5-high",
+            "claude-opus-5-5-high",
             &req_body,
             &visited,
             true,
             true,
         )
         .expect("hop 1 expected");
-        assert_eq!(hop1, "claude-sonnet-4-6");
+        assert_eq!(hop1, "claude-sonnet-5-5-medium");
         visited.insert(hop1.to_ascii_lowercase());
         current = hop1;
 
-        // Hop 2: claude-sonnet-4-6 -> gemini-4-carbon-high
+        // Hop 2: claude-sonnet-5-5-medium -> gemini-4-carbon-high
         let hop2 = resolve_next_fallback_model(
             &current,
-            "claude-sonnet-5-5-high",
+            "claude-opus-5-5-high",
             &req_body,
             &visited,
             true,
@@ -4274,7 +4261,7 @@ mod tests {
         // Hop 3: gemini-4-carbon-high -> gemini-4-hydrogen-high
         let hop3 = resolve_next_fallback_model(
             &current,
-            "claude-sonnet-5-5-high",
+            "claude-opus-5-5-high",
             &req_body,
             &visited,
             true,
@@ -4285,10 +4272,10 @@ mod tests {
         visited.insert(hop3.to_ascii_lowercase());
         current = hop3;
 
-        // No 4th hop back to claude-sonnet-5-5 or claude-sonnet-4-6 (already visited)
+        // No 4th hop back to claude-sonnet-5-5-medium (already visited)
         assert!(resolve_next_fallback_model(
             &current,
-            "claude-sonnet-5-5-high",
+            "claude-opus-5-5-high",
             &req_body,
             &visited,
             true,
@@ -5058,17 +5045,17 @@ mod tests {
     fn test_resolve_next_fallback_model_prefers_custom_targets() {
         let body = json!({});
         let mut visited_claude = HashSet::new();
-        visited_claude.insert("claude-sonnet-4-6".to_string());
+        visited_claude.insert("claude-sonnet-5-5-medium".to_string());
 
         let next_for_claude = resolve_next_fallback_model_with_custom(
-            "claude-sonnet-4-6",
+            "claude-sonnet-5-5-medium",
             "claude-sonnet-5-5-medium",
             &body,
             &visited_claude,
             true,
             true,
             Some("gemini-4-neon-medium"),
-            Some("claude-opus-4-6-thinking"),
+            Some("claude-opus-5-5-medium"),
         );
         assert_eq!(next_for_claude.as_deref(), Some("gemini-4-neon-medium"));
 
@@ -5083,9 +5070,9 @@ mod tests {
             true,
             true,
             Some("gemini-4-neon-medium"),
-            Some("claude-opus-4-6-thinking"),
+            Some("claude-opus-5-5-medium"),
         );
-        assert_eq!(next_for_gemini.as_deref(), Some("claude-opus-4-6-thinking"));
+        assert_eq!(next_for_gemini.as_deref(), Some("claude-opus-5-5-medium"));
     }
 
     fn make_slot_test_token(
@@ -5132,6 +5119,7 @@ mod tests {
             raw_tier: None,
             asar_disabled: false,
             api_proxy_disabled: false,
+            model_access: None,
         }
     }
 

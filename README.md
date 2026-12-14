@@ -1,5 +1,5 @@
 # Antigravity Tools 🚀
-> Professional Account Management & Protocol Proxy System for AI Services (v5.0.4)
+> Professional Account Management & Protocol Proxy System for AI Services (v5.0.6)
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
@@ -7,16 +7,18 @@
   <p>Multi-platform automation & multi-account matrix dispatch console</p>
 
   <p>
-    <a href="https://github.com/VtuberVN/Antigravity-Manager/releases">
-      <img src="https://img.shields.io/github/v/release/VtuberVN/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
+    <a href="https://github.com/lbjlaq/Antigravity-Manager/releases">
+      <img src="https://img.shields.io/github/v/release/lbjlaq/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
-    <a href="https://github.com/VtuberVN/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.4--pro-blue?style=flat-square" alt="Version">
+    <a href="https://github.com/lbjlaq/Antigravity-Manager">
+      <img src="https://img.shields.io/badge/Version-5.0.6-blue?style=flat-square" alt="Version">
     </a>
-    <img src="https://img.shields.io/badge/ASAR_Bridge-127.0.0.1%3A8989-10b981?style=flat-square" alt="ASAR Bridge">
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
     <img src="https://img.shields.io/badge/Frontend-React-61DAFB?style=flat-square" alt="React">
+    <a href="https://github.com/sponsors/lbjlaq">
+      <img src="https://img.shields.io/github/sponsors/lbjlaq?style=flat-square&logo=githubsponsors&logoColor=white&color=ea4aaa&label=Sponsor" alt="GitHub Sponsors">
+    </a>
     <img src="https://img.shields.io/badge/License-CC--BY--NC--SA--4.0-lightgrey?style=flat-square" alt="License">
   </p>
 
@@ -25,11 +27,11 @@
   </a>
 
   <p>
-    <a href="#detailed-feature-matrix">Features</a> • 
-    <a href="#gui-overview">GUI Overview</a> • 
-    <a href="#architecture">Architecture</a> • 
-    <a href="#installation">Installation</a> • 
-    <a href="#quick-integration-examples">Integration</a>
+    <a href="#-detailed-feature-matrix">Features</a> •
+    <a href="#-gui-overview">GUI Overview</a> •
+    <a href="#%EF%B8%8F-architecture">Architecture</a> •
+    <a href="#-installation">Installation</a> •
+    <a href="#-quick-integration-examples">Integration</a>
   </p>
 
   <p>
@@ -40,55 +42,21 @@
 
 ---
 
-## ⚡ Antigravity Manager Pro — ASAR Zero-Reload Fork (`VtuberVN/Antigravity-Manager`)
-
-> **🇬🇧 Fork Notice:** This repository is a specialized **ASAR Zero-Reload Fork** maintained at [`VtuberVN/Antigravity-Manager`](https://github.com/VtuberVN/Antigravity-Manager), built on top of [`lbjlaq/Antigravity-Manager`](https://github.com/lbjlaq/Antigravity-Manager) (v5.0.4) and integrating the native `v1internal` hot-rotation engine from `AntigravityHotRotator`. Upstream auto-update checks are disabled/repointed so your ASAR bridge is never overwritten by stock upstream builds.
->
-> **🇻🇳 Giới thiệu bản Fork:** Đây là phiên bản **Antigravity Manager Pro (ASAR Zero-Reload Fork)** tại [`VtuberVN/Antigravity-Manager`](https://github.com/VtuberVN/Antigravity-Manager), kế thừa nền tảng [`lbjlaq/Antigravity-Manager`](https://github.com/lbjlaq/Antigravity-Manager) (v5.0.4) kết hợp cơ chế xoay tài khoản nóng `v1internal` từ `AntigravityHotRotator`. Cơ chế tự cập nhật từ repo gốc đã được khóa/chuyển hướng để tránh ghi đè mất tính năng ASAR Bridge.
-
-### 🔥 What's New in This Fork / Điểm mới nổi bật (5 Core Upgrades)
-
-1. **Zero-Reload Native IDE Bridge (`127.0.0.1:8989`):**
-   - **EN:** Patches Antigravity IDE's `resources/app.asar` (with automatic `.bak` backup & one-click restore) to route `/v1internal:*` RPCs (`streamGenerateContent`, `generateContent`, `fetchAvailableModels`, `loadCodeAssist`) through a local Rust Axum bridge — rotating Google accounts **per HTTP request** without killing `language_server`, restarting the IDE, or modifying `state.vscdb`.
-   - **VI:** Vá trực tiếp `resources/app.asar` của Antigravity IDE (tự động sao lưu `.bak` & khôi phục 1 chạm) để điều hướng luồng `/v1internal:*` qua cầu nối Rust Axum nội bộ `127.0.0.1:8989` — xoay vòng tài khoản Google **trên từng request** mà không cần tắt IDE, không giết tiến trình `language_server`, không đụng chạm `state.vscdb`.
-2. **Dual-Track Multi-Agent Isolation (`👑 Claude Lead` vs `⚡ Gemini Worker`):**
-   - **EN:** Pins Claude Opus/Sonnet requests and Gemini Pro/Flash requests onto separate Google accounts in your pool so background subagents/workers never burn the quota or rate-limit window of your primary Claude coding session.
-   - **VI:** Tách luồng độc lập giữa `👑 Claude Lead` và `⚡ Gemini Worker` trên các tài khoản Google khác nhau trong bể (Pool), giúp các tác vụ phụ/subagent chạy Gemini không làm cạn quota hay dính rate-limit của tài khoản đang chạy Claude chính.
-3. **Adaptive TTFB Fast-Failover (`22s / 35s / 60s`) & Auto-Heal:**
-   - **EN:** Smart Time-To-First-Byte watchdog (`22s` standard, `35s` tools/vision, `60s` Claude/deep-thinking) instantly fails over on `429`/`503`/hung upstream, auto-heals `403 SERVICE_DISABLED` (project strip) & `400` `thoughtSignature`/`thinkingLevel` mismatches, and recovers empty-thinking SSE streams seamlessly.
-   - **VI:** Bộ canh thời gian phản hồi thông minh (`22s / 35s / 60s`) tự động nhảy sang tài khoản khỏe ngay khi gặp `429`/`503` hoặc treo mạng; tự chữa lỗi `403 SERVICE_DISABLED`, lỗi chữ ký `400 thoughtSignature`/`thinkingLevel` và tự phục hồi luồng SSE suy luận rỗng.
-4. **Future Model Auto-Discovery & Tier Priority (`ULTRA > PRO > FREE`):**
-   - **EN:** Zero hardcoded model ceiling — automatically discovers new upstream models live from `/v1internal:fetchAvailableModels` across your healthy pool (`ULTRA > PRO > FREE` priority) without leaking hidden internal subagent models into the IDE selector.
-   - **VI:** Tự động phát hiện và mở khóa các model mới từ `/v1internal:fetchAvailableModels` theo thứ tự ưu tiên gói `ULTRA > PRO > FREE` mà không cần hardcode tên model, đồng thời lọc sạch các model nội bộ ẩn để không làm rác menu chọn model trên IDE.
-5. **Unified Token Metering, Tray MiniView & Clean Ad-Free UI:**
-   - **EN:** Full zero-copy SSE `usageMetadata` token accounting (`prompt`, `candidates`, `cached`, `thoughts`) wired into Dashboard/Monitor/Token Stats, upgraded `430×460` System Tray MiniView with live Dual-Track badges, and removal of commercial affiliate relay promotions (`APIKEY.FUN` Transit Station).
-   - **VI:** Đo đếm chính xác 100% token SSE (`prompt`, `candidates`, `cached`, `thoughts`) đồng bộ thẳng vào Dashboard/Monitor/Token Stats, nâng cấp cửa sổ khay hệ thống `430×460` hiển thị trực tiếp trạng thái Dual-Track, và gỡ bỏ hoàn toàn mục quảng cáo trạm trung chuyển thương mại (`APIKEY.FUN`).
-
-### 📊 Comparison Table / Bảng so sánh kiến trúc
-
-| Feature / Tính năng | Stock Upstream (`lbjlaq` v5.0.4) | Standalone `AntigravityHotRotator` (C#) | **Antigravity Manager Pro (This Fork)** |
-| :--- | :--- | :--- | :--- |
-| **IDE Account Switching / Đổi tài khoản IDE** | Reloads IDE / restarts `language_server` + rewrites `state.vscdb` | Zero-Reload via `app.asar` patch (`127.0.0.1:8989`) | **Zero-Reload via `app.asar` patch (`127.0.0.1:8989`) + Classic mode fallback** |
-| **Multi-Agent Quota Isolation / Tách luồng** | Shared active IDE account | Single rotating cursor | **Dual-Track (`👑 Claude Lead` + `⚡ Gemini Worker`)** |
-| **Upstream Hang / `429` Recovery** | Manual switch or background quota poll | Basic retry on `429`/`503` | **Adaptive TTFB (`22s/35s/60s`) + `403`/`400`/SSE Thinking Auto-Heal** |
-| **Model Catalog / Danh mục Model** | Static mapping for external API clients | Static/manual `models_catalog.json` | **Live Auto-Discovery (`ULTRA > PRO > FREE`) + clean IDE dropdown** |
-| **OpenAI / Anthropic Gateway (`:8045`)** | ✅ Built-in multi-protocol gateway | ❌ IDE-only proxy | **✅ Both `:8045` Gateway AND `:8989` Native IDE Bridge sharing one Pool** |
-| **Token Stats & Request Monitor** | `:8045` proxy traffic only | Basic counter | **Unified `:8045` + `:8989` zero-copy SSE token metering** |
-
-### ⚖️ Honest Pros & Cons / Ưu điểm & Hạn chế thực tế
-
-- **✅ Pros / Ưu điểm:**
-  - **EN:** Zero IDE interruption mid-conversation (chat context & open terminals stay intact while accounts rotate seamlessly in milliseconds); unified Rust single-binary performance; shares one OAuth pool across Antigravity IDE (`:8989`) and Claude Code / Codex / OpenAI clients (`:8045`); one-click ASAR backup restoration.
-  - **VI:** Không bao giờ bị văng hay khởi động lại cửa sổ Antigravity IDE khi đang chat dở; hiệu năng Rust nhẹ và ổn định; dùng chung một bể tài khoản OAuth cho cả Antigravity IDE (`:8989`) lẫn Claude Code / Codex (`:8045`); có nút khôi phục file `app.asar.bak` gốc an toàn bất cứ lúc nào.
-- **⚠️ Cons & Trade-offs / Hạn chế cần lưu ý:**
-  - **EN:** Patching `app.asar` modifies the local IDE bundle (macOS requires automatic ad-hoc `codesign` re-signing, handled by the patcher; Windows may require Write permission if installed under `Program Files`); whenever Antigravity IDE itself updates to a new version, `app.asar` is replaced by the installer and you must click **"Patch ASAR"** once again (or leave Auto-Patch enabled); Antigravity Manager Pro must remain running in the system tray while coding so `127.0.0.1:8989` stays reachable.
-  - **VI:** Cơ chế vá `app.asar` can thiệp vào gói cài đặt cục bộ của IDE (trên macOS cần ký lại `codesign` ad-hoc tự động; trên Windows nếu cài trong `Program Files` có thể cần quyền ghi file); mỗi khi bản thân ứng dụng Antigravity IDE cập nhật phiên bản mới, bộ cài IDE sẽ ghi đè lại `app.asar` nên bạn cần bấm **"Patch ASAR"** lại 1 lần; đồng thời cần để Antigravity Manager Pro chạy ngầm ở khay hệ thống (System Tray) trong lúc code để cổng `127.0.0.1:8989` luôn mở.
-
----
-
 **Antigravity Tools** is an all-in-one desktop application designed for developers and AI enthusiasts. It perfectly combines multi-account management, protocol conversion, and smart request scheduling to provide you with a stable, high-speed, and low-cost **Local AI Relay Station**.
 
 By leveraging this app, you can transform common Web Sessions (Google/Anthropic) into standardized API interfaces, completely eliminating the protocol gap between different providers.
+
+## 📦 Editions & Quick Download
+
+Choose the channel that best fits your workflow (both editions share `~/.antigravity_tools/` seamlessly and can run side-by-side):
+
+| Edition / Channel | Positioning | Best For | Direct Download / Homebrew |
+| :--- | :--- | :--- | :--- |
+| **🚀 Antigravity Tools (Stable)** | Full AI protocol proxy &amp; relay gateway (`main`) | Local OpenAI / Anthropic Claude / Gemini API conversion, Docker &amp; headless deployment | **[Download Latest](https://github.com/lbjlaq/Antigravity-Manager/releases/latest)** · `brew install --cask antigravity-tools` |
+| **🧪 Antigravity Tools (Beta Preview)** | Early-access preview builds (`beta`) | Testing upcoming model routing &amp; protocol adaptations | **[Download Preview](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/preview)** |
+| **⚡ Antigravity Manager (Zero-Proxy)** | Lightweight native 4-host switcher, dual-pool quota monitor, local SQLite telemetry &amp; `am` CLI ([`antigravity-manager`](https://github.com/lbjlaq/Antigravity-Manager/tree/antigravity-manager)) | Seamless account switching &amp; quota monitoring without running a local proxy | **[Download Manager](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/antigravity-manager)** · `brew install --cask antigravity-manager` |
+
+> First time using Homebrew? Run `brew tap lbjlaq/antigravity-manager https://github.com/lbjlaq/Antigravity-Manager` once, then install either cask above.
 
 ## 💖 Sponsors
 
@@ -98,12 +66,21 @@ By leveraging this app, you can transform common Web Sessions (Google/Anthropic)
 | <img src="docs/images/APIKEYFUN.png" width="200" alt="APIKEYFUN Logo"> | Thanks to **APIKEY.FUN** for sponsoring this project! APIKEY.FUN is a professional enterprise-grade AI relay station, dedicated to providing stable, efficient, and low-cost AI model API access services for enterprise and individual developers. The platform supports mainstream popular models such as Claude, OpenAI, and Gemini, with prices as low as 7% of the official original price. Register through [this exclusive link](https://apikey.fan/register?aff=AntManager) for this project to enjoy an exclusive offer of up to **permanent 5% off on top-ups**. |
 | <img src="docs/images/claudeapilogo.png" width="200" alt="Claude API Logo"> | Thanks to **Claude API** for supporting this project! claudeapi.com is a **Claude API** relay station built on **official and AWS channels**, focused exclusively on Claude, delivering high stability and low latency with full support for Claude Code. Exclusive offer: register via this [exclusive link](https://console.claudeapi.com/register?source=antigravity) to get **free trial credits — zero setup, get started instantly**; enjoy an extra **5% off** when you top up (Contact Support). |
 | <img src="docs/images/AICodeMirror.jpg" width="200" alt="AICodeMirror Logo"> | Thanks to **AICodeMirror** for sponsoring this project! AICodeMirror provides official high-stability relay services for Claude Code / Codex / Gemini CLI, supporting enterprise-grade concurrency, fast invoicing, and 24/7 dedicated technical support. Claude Code / Codex / Gemini official channels at 38% / 2% / 9% of original price, with extra discounts on top-ups! AICodeMirror offers special benefits for Antigravity-Manager users: register via [this link](https://aicodemirror.ai/register?invitecode=MV5XUM) to enjoy 20% off your first top-up, and enterprise customers can get up to 25% off! |
+| <a href="https://proxylane.dev/go/ag-gh"><img src="docs/images/proxylane_logo.png" width="200" alt="ProxyLane Logo"></a> | Thanks to **ProxyLane** for sponsoring this project! ProxyLane is the recommended proxy partner for the built-in **Proxy Pool**: dedicated static residential (ISP) IPs and rotating residential proxies over HTTP and SOCKS5, so every Antigravity account can run on its own home IP. Static IPs start at $4.90 per IP per month with unlimited traffic; pay by card, PayPal or USDT. Exclusive offer for Antigravity Tools users: register via [this link](https://proxylane.dev/go/ag-gh) and enter the **"ANTIGRAVITY20"** promo code to get **20% off**. Setup guide: [Proxy Pool: one static IP per account](#-proxy-pool-one-static-ip-per-account). |
 
 ### ☕ Support
 
-If you find this project helpful, feel free to buy me a coffee!
+If you find this project helpful, feel free to support ongoing development via [GitHub Sponsors](https://github.com/sponsors/lbjlaq) or Buy Me a Coffee! Want your GitHub avatar or logo featured in this README? Choose the **README Backer ($25/mo)** or **Silver Sponsor ($150/mo)** tier on GitHub Sponsors.
 
-<a href="https://www.buymeacoffee.com/Ctrler" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-green.png" alt="Buy Me A Coffee" style="height: 60px !important; width: 217px !important;"></a>
+<p align="center">
+  <a href="https://github.com/sponsors/lbjlaq" target="_blank" rel="noopener noreferrer">
+    <img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" height="48" />
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://www.buymeacoffee.com/Ctrler" target="_blank" rel="noopener noreferrer">
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-green.png" alt="Buy Me A Coffee" height="48" />
+  </a>
+</p>
 
 | Alipay | WeChat Pay | Buy Me a Coffee |
 | :---: | :---: | :---: |
@@ -262,6 +239,82 @@ antigravity-server
 antigravity-server --no-web
 ```
 
+### Option E: Linux / Windows Server Headless (Native, no GUI)
+
+For dedicated servers, each release publishes standalone headless archives containing the native `antigravity-server` binary plus the Web UI assets (`dist/`). One-line installers download and unpack them without installing the desktop GUI:
+
+```bash
+# Linux (x86_64 / aarch64 auto-detected)
+curl -fsSL https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.sh | bash
+```
+
+```powershell
+# Windows x64 (PowerShell)
+irm https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.ps1 | iex
+```
+
+#### Installer parameters
+
+**Linux (`install-headless.sh`)** — set as environment variables before the command:
+
+| Variable | Description | Default |
+|---|---|---|
+| `INSTALL_DIR` | **Installation directory** where `antigravity-server` and `dist/` are placed | `$HOME/.local/antigravity-server` |
+| `VERSION` | Release version to install (e.g. `5.0.4`, with or without `v`) | latest release |
+| `DRY_RUN` | Set to `1` to print actions without executing | `0` |
+| `REPO` | Source repository (override for forks) | `lbjlaq/Antigravity-Manager` |
+| `GITHUB_MIRROR` | Download proxy prefix, e.g. `https://gh-proxy.org/` | direct GitHub |
+| `ASSET_DIR` | Local asset directory for offline testing (skips download) | unset |
+
+> The mirror only applies to archive downloads; it does not proxy the GitHub API. If version detection fails due to API rate limits, pass `VERSION=x.y.z` explicitly.
+
+Example — custom install path and a specific version:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.sh \
+  | INSTALL_DIR=/opt/antigravity-server VERSION=5.0.4 bash
+```
+
+**Windows (`install-headless.ps1`)** — pass as PowerShell parameters:
+
+| Parameter | Description | Default |
+|---|---|---|
+| `-InstallDir` | **Installation directory** where `antigravity-server.exe` and `dist\` are placed | `$env:LOCALAPPDATA\AntigravityServer` |
+| `-Version` | Release version to install (e.g. `5.0.4`) | latest release |
+| `-DryRun` | Print actions without executing | off |
+| `-Repo` | Source repository (override for forks) | `lbjlaq/Antigravity-Manager` |
+| `-GithubMirror` | Download proxy prefix, e.g. `https://gh-proxy.org/` | direct GitHub |
+| `-AssetDir` | Local asset directory for offline testing | unset |
+
+The `irm ... | iex` pipe form cannot pass parameters. To specify a version or install path, invoke the script as a scriptblock:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.ps1))) -InstallDir "$env:LOCALAPPDATA\AntigravityServer" -Version 5.0.4
+```
+
+Both installers place the binary and `dist/` as siblings under the install directory. The layout is:
+
+```
+<INSTALL_DIR>/
+  antigravity-server(.exe)
+  dist/
+  VERSION
+```
+
+Then start the server (headless mode binds `0.0.0.0:8045` by default — set `ABV_API_KEY` for production and `ABV_BIND_LOCAL_ONLY=1` for localhost-only):
+
+```bash
+ABV_API_KEY='your-key' ./antigravity-server -p 8045
+```
+
+> [!NOTE]
+> The headless binary links against GTK/WebKit. On Debian/Ubuntu install the runtime libs first:
+> `sudo apt-get install -y libgtk-3-0 libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 libsoup-3.0-0 libgdk-pixbuf-2.0-0`
+> (verify with `ldd antigravity-server | grep 'not found'` — it should print nothing).
+
+> [!NOTE]
+> These installers only download and unpack files; they do **not** register any system service. Use systemd / NSSM / Task Scheduler for process management.
+
 > [!TIP]
 > **🧪 Pulling Beta / Preview Images**:
 > To test the latest Beta pre-release features, specify the corresponding Beta version tag (pre-releases are published independently and will never overwrite the `latest` stable tag):
@@ -350,6 +403,31 @@ env WEBKIT_DISABLE_DMABUF_RENDERER=1 ANTIGRAVITY_FORCE_WAYLAND=1 antigravity-too
 4. The app automatically continues the flow and saves the account; if it doesn’t, click “I already authorized, continue” to finish manually.
 
 > Note: the auth URL contains a one-time local callback port. Always use the latest URL shown in the dialog. If the app isn’t running or the dialog is closed during auth, the browser may show `localhost refused connection`.
+
+### 🌐 Proxy Pool: One Static IP per Account
+
+Accounts that share one exit IP, or log in from datacenter IPs, are easier to link together and flag. Antigravity Tools can pin every account to its own proxy in **Settings → Proxy Settings → Proxy Pool**.
+
+1. **Get one proxy per account.** Recommended partner: [ProxyLane](https://proxylane.dev/go/ag-docs) (promo code `ANTIGRAVITY20`, 20% off).
+   - **Static residential (ISP) IP**: the same home IP for the whole rental term, best for long-lived accounts. One IP per account, from $4.90/month, unlimited traffic.
+   - **Rotating residential**: paid per GB; give each account its own sticky session (up to 72 h, a replacement IP stays in the same city).
+2. **Import.** Click **Import** and paste one proxy per line. Supported formats:
+
+   ```text
+   socks5://user:pass@203.0.113.10:1080
+   http://user:pass@203.0.113.11:8080
+   203.0.113.12:8080:user:pass
+   ```
+
+   `host:port:user:pass` lines (the ProxyLane static IP export format) are imported as `http://`. A rotating residential session per account looks like:
+
+   ```text
+   http://USER_c_US_city_Chicago_s_acc01_ttl_72h:PASS@us.gw.proxylane.dev:10000
+   http://USER_c_US_city_Chicago_s_acc02_ttl_72h:PASS@us.gw.proxylane.dev:10000
+   ```
+
+3. **One IP, one account.** Edit each proxy and set **Max Accounts** to `1`, then open **Bindings** (🔗) and bind each account to its proxy. Bindings are saved in `proxy_pool.account_bindings` and survive restarts.
+4. **Enable and test.** Turn on the Proxy Pool switch and click **Test All**; healthy proxies show their latency.
 
 ### How to use with JeikCode? (Recommended)
 [JeikCode](https://github.com/jeikl/JeikCode) is a modern terminal AI Coding Agent crafted by the core maintainer of this project, featuring native deep integration with Antigravity-Manager, delivering **95%+ KV-Cache hit rate** and seamless reasoning level control.
@@ -575,7 +653,7 @@ In clients that support OpenAI protocol (e.g., Cherry Studio), you can configure
 
 ## 📝 Changelog
 
-> Latest version **v5.0.4** (2026-11-20): Streaming zero-tampering standards and resilient scheduling evolution — canonical `finishReason: "STOP"` and `[DONE]` frames for thought-only streams with zero content tampering, faithfully preserving accumulated token usage and diagnostics transparency (Fixes #4008); precise streaming truncation semantics preserving `MAX_TOKENS` and adding model-family boundaries for tier promotion (Fixes #4006, PR #4007); injected `[SYSTEM MANDATE]` authority anchor to completely eliminate instruction decay and rule forgetting under large-prompt stealth sideloading (Ref #3997); official Hub baseline upgraded to 2.33.0 (CL 1023160026) with local binary dynamic extraction (Fixes #3998); Antigravity IDE dual-write seamless hot-switch and onboarding terms suppression; Gemini 4+ dynamic codename extraction with Neon quota UI migration (Fixes #3745); enforced `type: array` on nested tool schemas and added discriminated object union merging (Fixes #4001, PR #3878); CacheFirst sticky session deadlock prevention via auto-unbinding and pool failover (Fixes #4002); mutual exclusion between capacity exhaustion and budget degradation (Fixes #4000); cache-settling delay grace window maximizing long-context prefix reuse; 403 recovery authority and transparent probe error surfacing (Ref #3995, PR #4010); dual-track updates with Homebrew switching and instant channel linkage.
+> Latest version **v5.0.6** (2026-12-06): Reliable account ban-probe cooldown persistence and dynamic model selection (Fixes #4201, PR #4218, #4221); Hub desktop credential fallback on account switch (Fixes #4149, PR #4169); configurable non-network `requestType` with the existing default preserved (Fixes #4160, PR #4170); OAuth code resubmission success handling (Fixes #4193, PR #4196); Accounts-page accessibility improvements (PR #4182, #4183); corrected ProxyLane pricing and English README navigation (PR #4197, #4179). (Thanks to @koeria, @chenxiaokeng666-prog, @SwiftAdviser)
 
 👉 **[View Full Changelog → CHANGELOG_EN.md](CHANGELOG_EN.md)**
 

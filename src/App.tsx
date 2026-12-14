@@ -5,17 +5,18 @@ import Dashboard from './pages/Dashboard';
 import Accounts from './pages/Accounts';
 import Settings from './pages/Settings';
 import ApiProxy from './pages/ApiProxy';
-import AsarBridge from './pages/AsarBridge';
 import Monitor from './pages/Monitor';
 import TokenStats from './pages/TokenStats';
 import Security from './pages/Security';
 import ThemeManager from './components/common/ThemeManager';
 import ZoomManager from './components/common/ZoomManager';
 import UserToken from './pages/UserToken';
+import { ApiKeyFun } from './pages/ApiKeyFun';
 import { UpdateNotification } from './components/UpdateNotification';
 import SuggestionDeleteThinkingModal from './components/common/SuggestionDeleteThinkingModal';
 import DebugConsole from './components/debug/DebugConsole';
 import { useEffect, useState } from 'react';
+import { MotionConfig } from 'framer-motion';
 import { useConfigStore, normalizeLanguageCode } from './stores/useConfigStore';
 import { useAccountStore } from './stores/useAccountStore';
 import { useViewStore } from './stores/useViewStore';
@@ -24,8 +25,16 @@ import { listen } from '@tauri-apps/api/event';
 import { isTauri } from './utils/env';
 import { request as invoke } from './utils/request';
 import { AdminAuthGuard } from './components/common/AdminAuthGuard';
+import { showToast } from './components/common/ToastContainer';
+import {
+  dismissHubUpdateNoticePermanently,
+  isHubUpdateNoticeDismissed,
+} from './utils/hubUpdateNotice';
 import MiniView from './components/layout/MiniView';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+
+// 官方 Hub 更新提示每进程只飘一次（避免 React StrictMode 双挂载重复弹）
+let hubUpdateNoticeShown = false;
 
 const router = createBrowserRouter([
   {
@@ -46,10 +55,6 @@ const router = createBrowserRouter([
         element: <Accounts />,
       },
       {
-        path: 'asar-bridge',
-        element: <AsarBridge />,
-      },
-      {
         path: 'api-proxy',
         element: <ApiProxy />,
       },
@@ -64,6 +69,10 @@ const router = createBrowserRouter([
       {
         path: 'user-token',
         element: <UserToken />,
+      },
+      {
+        path: 'apikey-fun',
+        element: <ApiKeyFun />,
       },
       {
         path: 'security',
@@ -84,7 +93,7 @@ const router = createBrowserRouter([
 function App() {
   const { config, loadConfig } = useConfigStore();
   const { fetchCurrentAccount, fetchAccounts } = useAccountStore();
-  const { i18n } = useTranslation();
+  const { t, i18n } = useTranslation();
 
   useEffect(() => {
     loadConfig();
@@ -97,6 +106,7 @@ function App() {
     const currentLang = normalizeLanguageCode(i18n.language);
     if (targetLang !== currentLang) {
       i18n.changeLanguage(targetLang);
+      document.documentElement.lang = targetLang;
       document.documentElement.dir = targetLang === 'ar' ? 'rtl' : 'ltr';
     }
   }, [config?.language]);
@@ -155,7 +165,7 @@ function App() {
     // 监听托盘显示主窗口事件
     unlistenPromises.push(
       listen('tray://show-window', async () => {
-        if (!isTauri() && useViewStore.getState().isMiniView) {
+        if (useViewStore.getState().isMiniView) {
           useViewStore.getState().setMiniView(false);
         }
       })
@@ -177,6 +187,8 @@ function App() {
     unlistenPromises.push(
       listen('app://trigger-update', () => {
         console.log('[App] Received app://trigger-update event, showing updater...');
+        setIsManualUpdateTrigger(true);
+        setManualUpdateTriggerSeq((seq) => seq + 1);
         setShowUpdateNotification(true);
       })
     );
@@ -197,6 +209,7 @@ function App() {
           if (cfg.language) {
             const normalized = normalizeLanguageCode(cfg.language);
             i18n.changeLanguage(normalized);
+            document.documentElement.lang = normalized;
             document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
           }
         }
@@ -219,6 +232,7 @@ function App() {
           if (cfg.language) {
             const normalized = normalizeLanguageCode(cfg.language);
             i18n.changeLanguage(normalized);
+            document.documentElement.lang = normalized;
             document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
           }
         }
@@ -248,6 +262,7 @@ function App() {
         const lang = event.payload.language;
         const normalized = normalizeLanguageCode(lang);
         i18n.changeLanguage(normalized);
+        document.documentElement.lang = normalized;
         document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
         const current = useConfigStore.getState().config;
         if (current) {
@@ -266,6 +281,8 @@ function App() {
 
   // Update notification state
   const [showUpdateNotification, setShowUpdateNotification] = useState(false);
+  const [isManualUpdateTrigger, setIsManualUpdateTrigger] = useState(false);
+  const [manualUpdateTriggerSeq, setManualUpdateTriggerSeq] = useState(0);
 
   // Check for updates on startup
   useEffect(() => {
@@ -276,6 +293,7 @@ function App() {
         console.log('[App] Should check updates:', shouldCheck);
 
         if (shouldCheck) {
+          setIsManualUpdateTrigger(false);
           setShowUpdateNotification(true);
           // 我们这里只负责显示通知组件，通知组件内部会去调用 check_for_updates
           // 我们在显示组件后，标记已经检查过了（即便失败或无更新，组件内部也会处理）
@@ -290,6 +308,43 @@ function App() {
     // Delay check to avoid blocking initial render
     const timer = setTimeout(checkUpdates, 2000);
     return () => clearTimeout(timer);
+  }, []);
+
+  // 官方 Hub 版本提示：只提示，不改变出站指纹（CL 无法自动获取，必须与版本成对校准）
+  // 文案走 i18n（hub_update.available），各语言仅翻译尾部说明，版本前缀保持统一
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.location.search.includes('mini')) return;
+    if (hubUpdateNoticeShown || isHubUpdateNoticeDismissed()) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await invoke<{ current: string; latest: string | null; update_available: boolean }>('check_hub_update');
+        if (cancelled || hubUpdateNoticeShown) return;
+        if (res?.update_available && res.latest && !isHubUpdateNoticeDismissed(res.latest)) {
+          hubUpdateNoticeShown = true;
+          showToast(
+            t('hub_update.available', {
+              version: res.latest,
+              defaultValue: 'antigravity hub latest: {{version}}',
+            }),
+            'info',
+            8000,
+            {
+              action: {
+                label: t('hub_update.dont_show_again', "Don't show again"),
+                onClick: () => dismissHubUpdateNoticePermanently(),
+              },
+            }
+          );
+        }
+      } catch {
+        // 静默：更新提示失败不影响任何功能
+      }
+    }, 3000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, []);
 
   const isMini =
@@ -323,24 +378,35 @@ function App() {
       }
     }
     return (
-      <AdminAuthGuard>
-        <ThemeManager />
-        <MiniView />
-      </AdminAuthGuard>
+      <MotionConfig reducedMotion="user">
+        <AdminAuthGuard>
+          <ThemeManager />
+          <MiniView />
+        </AdminAuthGuard>
+      </MotionConfig>
     );
   }
 
   return (
-    <AdminAuthGuard>
-      <ThemeManager />
-      <ZoomManager />
-      <DebugConsole />
-      <SuggestionDeleteThinkingModal />
-      {showUpdateNotification && (
-        <UpdateNotification onClose={() => setShowUpdateNotification(false)} />
-      )}
-      <RouterProvider router={router} />
-    </AdminAuthGuard>
+    <MotionConfig reducedMotion="user">
+      <AdminAuthGuard>
+        <ThemeManager />
+        <ZoomManager />
+        <DebugConsole />
+        <SuggestionDeleteThinkingModal />
+        {showUpdateNotification && (
+          <UpdateNotification
+            manualTrigger={isManualUpdateTrigger}
+            manualTriggerSeq={manualUpdateTriggerSeq}
+            onClose={() => {
+              setShowUpdateNotification(false);
+              setIsManualUpdateTrigger(false);
+            }}
+          />
+        )}
+        <RouterProvider router={router} />
+      </AdminAuthGuard>
+    </MotionConfig>
   );
 }
 

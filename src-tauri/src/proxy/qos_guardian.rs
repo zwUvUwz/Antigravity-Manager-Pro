@@ -1138,6 +1138,7 @@ mod tests {
             raw_tier: None,
             asar_disabled: false,
             api_proxy_disabled: false,
+            model_access: None,
         }
     }
 

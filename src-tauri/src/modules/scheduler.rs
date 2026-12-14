@@ -54,19 +54,24 @@ fn load_warmup_history() -> HashMap<String, i64> {
 fn save_warmup_history(history: &HashMap<String, i64>) {
     if let Ok(path) = get_warmup_history_path() {
         if let Ok(content) = serde_json::to_string_pretty(history) {
-            let _ = std::fs::write(&path, content);
+            if let Err(e) = crate::utils::fs::write_atomic(&path, content.as_bytes()) {
+                logger::log_warn(&format!(
+                    "[Scheduler] Failed to persist warmup history atomically: {}",
+                    e
+                ));
+            }
         }
     }
 }
 
 pub fn record_warmup_history(key: &str, timestamp: i64) {
-    let mut history = WARMUP_HISTORY.lock().unwrap();
+    let mut history = WARMUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     history.insert(key.to_string(), timestamp);
     save_warmup_history(&history);
 }
 
 pub fn check_cooldown(key: &str, cooldown_seconds: i64) -> bool {
-    let history = WARMUP_HISTORY.lock().unwrap();
+    let history = WARMUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&last_ts) = history.get(key) {
         let now = chrono::Utc::now().timestamp();
         now - last_ts < cooldown_seconds
@@ -75,18 +80,54 @@ pub fn check_cooldown(key: &str, cooldown_seconds: i64) -> bool {
     }
 }
 
-/// Helper to parse ISO8601 / RFC3339 string to timestamp
+/// Helper to parse ISO8601 / RFC3339 or common slash/dash quota reset timestamps to UTC seconds
 fn parse_reset_time_ts(s: &str) -> Option<i64> {
-    if s.is_empty() {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.timestamp());
     }
-    if let Ok(dt) = DateTime::parse_from_str(s, "%Y/%m/%d %H:%M:%S") {
-        return Some(dt.timestamp());
+    for fmt in [
+        "%Y/%m/%d %H:%M:%S %z",
+        "%Y-%m-%d %H:%M:%S %z",
+        "%Y/%m/%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M:%S%:z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
+            return Some(dt.timestamp());
+        }
+    }
+    for fmt in [
+        "%Y/%m/%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(ndt.and_utc().timestamp());
+        }
     }
     None
+}
+
+/// Determine the weekly warmup cycle identifier for a full (`remaining_fraction >= 0.999`) bucket.
+///
+/// - Empty `reset_time`: returns `Some("initial")` to activate an uninitialized weekly timer.
+/// - Valid timestamp with `now_ts >= reset_ts - 60`: returns `Some(reset_ts.to_string())`.
+/// - Future or unparseable non-empty `reset_time`: returns `None` so an unparsed format never
+///   triggers a premature cold-start warmup before reset.
+fn weekly_warmup_cycle_id(reset_time: &str, now_ts: i64) -> Option<String> {
+    if reset_time.trim().is_empty() {
+        return Some("initial".to_string());
+    }
+    let reset_ts = parse_reset_time_ts(reset_time)?;
+    if now_ts >= reset_ts - 60 {
+        Some(reset_ts.to_string())
+    } else {
+        None
+    }
 }
 
 /// Select a real upstream model from `pool_models` to ping for a given group, honoring
@@ -183,8 +224,9 @@ pub fn start_scheduler(
                 continue;
             };
 
-            // Must be enabled by user in Settings
-            if !app_config.scheduled_warmup.enabled {
+            // Must be enabled by user in Settings and not paused by silent mode
+            if !app_config.scheduled_warmup.enabled || config::is_silent_mode_effective(&app_config)
+            {
                 continue;
             }
 
@@ -200,7 +242,7 @@ pub fn start_scheduler(
             let mut tasks_to_run = Vec::new();
 
             for acc in &accounts {
-                if acc.disabled || acc.proxy_disabled || acc.banned || acc.validation_blocked {
+                if !quota::is_account_eligible_for_warmup(acc, now_ts) {
                     continue;
                 }
 
@@ -235,30 +277,13 @@ pub fn start_scheduler(
 
                             // If fraction is 1.0 (100% full)
                             if bucket.remaining_fraction >= 0.999 {
-                                let reset_ts_opt = parse_reset_time_ts(&bucket.reset_time);
-                                let should_warmup = match reset_ts_opt {
-                                    Some(reset_ts) => {
-                                        // Periodic reset: current time has passed reset_time (with 1 min buffer)
-                                        now_ts >= reset_ts - 60
-                                    }
-                                    None => {
-                                        // Cold start: reset_time is empty (e.g. Gemini weekly bucket not yet activated this week)
-                                        // Triggering a warmup activates the 7-day timer upstream.
-                                        true
-                                    }
-                                };
-
-                                if should_warmup {
-                                    let history_key = match reset_ts_opt {
-                                        Some(reset_ts) => format!(
-                                            "{}:{}:weekly:{}",
-                                            acc.email, bucket.bucket_id, reset_ts
-                                        ),
-                                        None => format!(
-                                            "{}:{}:weekly:initial",
-                                            acc.email, bucket.bucket_id
-                                        ),
-                                    };
+                                if let Some(cycle_id) =
+                                    weekly_warmup_cycle_id(&bucket.reset_time, now_ts)
+                                {
+                                    let history_key = format!(
+                                        "{}:{}:weekly:{}",
+                                        acc.email, bucket.bucket_id, cycle_id
+                                    );
 
                                     // 6-day cooldown for the same cycle + 1h backoff on previous failure
                                     if !check_cooldown(&history_key, 6 * 86400)
@@ -394,7 +419,7 @@ pub fn start_scheduler(
             // Regularly clean up history (keep last 30 days)
             {
                 let now_ts = Utc::now().timestamp();
-                let mut history = WARMUP_HISTORY.lock().unwrap();
+                let mut history = WARMUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
                 let cutoff = now_ts - 30 * 86400;
                 history.retain(|_, &mut ts| ts > cutoff);
             }
@@ -404,6 +429,10 @@ pub fn start_scheduler(
 
 /// Trigger immediate smart warmup check for a single account (e.g. on manual trigger / recovered event)
 pub async fn trigger_warmup_for_account(account: &Account) {
+    if !quota::is_account_eligible_for_warmup(account, Utc::now().timestamp()) {
+        return;
+    }
+
     let Ok((token, pid)) = quota::get_valid_token_for_warmup(account).await else {
         return;
     };
@@ -422,7 +451,7 @@ pub async fn trigger_warmup_for_account(account: &Account) {
         return;
     };
 
-    if !app_config.scheduled_warmup.enabled {
+    if !app_config.scheduled_warmup.enabled || config::is_silent_mode_effective(&app_config) {
         return;
     }
 
@@ -441,24 +470,9 @@ pub async fn trigger_warmup_for_account(account: &Account) {
                 }
 
                 if bucket.remaining_fraction >= 0.999 {
-                    let reset_ts_opt = parse_reset_time_ts(&bucket.reset_time);
-                    let should_warmup = match reset_ts_opt {
-                        Some(reset_ts) => now_ts >= reset_ts - 60,
-                        None => true, // Cold-start for uninitialized weekly timer (Gemini)
-                    };
-
-                    if should_warmup {
-                        let history_key = match reset_ts_opt {
-                            Some(reset_ts) => {
-                                format!(
-                                    "{}:{}:weekly:{}",
-                                    account.email, bucket.bucket_id, reset_ts
-                                )
-                            }
-                            None => {
-                                format!("{}:{}:weekly:initial", account.email, bucket.bucket_id)
-                            }
-                        };
+                    if let Some(cycle_id) = weekly_warmup_cycle_id(&bucket.reset_time, now_ts) {
+                        let history_key =
+                            format!("{}:{}:weekly:{}", account.email, bucket.bucket_id, cycle_id);
 
                         if !check_cooldown(&history_key, 6 * 86400)
                             && !is_warmup_failure_backed_off(
@@ -512,9 +526,10 @@ mod tests {
     fn test_pick_model_for_group_never_returns_bare_group_placeholders() {
         let monitored = vec!["claude".to_string(), "gemini".to_string()];
         let pool = vec![
-            "gemini-4-neon-high".to_string(),
-            "claude-sonnet-5-5-medium".to_string(),
-            "claude-opus-5-5-medium".to_string(),
+            "gemini-3.8-flash-high".to_string(),
+            "gemini-3.8-flash-low".to_string(),
+            "claude-sonnet-4-6".to_string(),
+            "claude-opus-4-6-thinking".to_string(),
         ];
 
         let claude_model =
@@ -525,24 +540,26 @@ mod tests {
         let gemini_model =
             pick_model_for_group("Gemini Models", "gemini-weekly", &monitored, &pool);
         assert_ne!(gemini_model, "gemini");
-        assert_eq!(gemini_model, "gemini-4-neon-high");
+        assert_eq!(gemini_model, "gemini-3.8-flash-low");
     }
 
     #[test]
     fn test_pick_model_for_group_honors_present_monitored_and_skips_retired() {
         let pool = vec![
             "gemini-4-neon-high".to_string(),
-            "claude-opus-5-5-medium".to_string(),
+            "claude-opus-4-6-thinking".to_string(),
         ];
 
+        // Present monitored model is honored
         let explicit = pick_model_for_group(
             "Claude and GPT models",
             "3p-weekly",
-            &["claude-opus-5-5-medium".to_string()],
+            &["claude-opus-4-6-thinking".to_string()],
             &pool,
         );
-        assert_eq!(explicit, "claude-opus-5-5-medium");
+        assert_eq!(explicit, "claude-opus-4-6-thinking");
 
+        // Retired monitored model not in pool falls back to an active pool model
         let fallback_gemini = pick_model_for_group(
             "Gemini Models",
             "gemini-weekly",
@@ -562,5 +579,90 @@ mod tests {
         assert!(!is_warmup_failure_backed_off(key, 13_601, 3600));
         clear_warmup_failure(key);
         assert!(!is_warmup_failure_backed_off(key, 10_300, 3600));
+    }
+
+    #[test]
+    fn parse_reset_time_ts_supports_rfc3339_and_slash_or_dash_utc_formats() {
+        let expected_ts = DateTime::parse_from_rfc3339("2026-04-20T12:30:45Z")
+            .unwrap()
+            .timestamp();
+
+        assert_eq!(
+            parse_reset_time_ts("2026-04-20T12:30:45Z"),
+            Some(expected_ts)
+        );
+        assert_eq!(
+            parse_reset_time_ts("  2026-04-20T20:30:45+08:00 "),
+            Some(expected_ts)
+        );
+        assert_eq!(
+            parse_reset_time_ts("2026/04/20 12:30:45"),
+            Some(expected_ts)
+        );
+        assert_eq!(
+            parse_reset_time_ts("2026-04-20 12:30:45"),
+            Some(expected_ts)
+        );
+        assert_eq!(
+            parse_reset_time_ts("2026/04/20 12:30:45 +0000"),
+            Some(expected_ts)
+        );
+
+        let expected_hm_ts = DateTime::parse_from_rfc3339("2026-04-20T12:30:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            parse_reset_time_ts("2026/04/20 12:30"),
+            Some(expected_hm_ts)
+        );
+        assert_eq!(
+            parse_reset_time_ts("2026-04-20 12:30"),
+            Some(expected_hm_ts)
+        );
+
+        assert_eq!(parse_reset_time_ts(""), None);
+        assert_eq!(parse_reset_time_ts("   "), None);
+        assert_eq!(parse_reset_time_ts("TBD"), None);
+    }
+
+    #[test]
+    fn weekly_warmup_cycle_id_distinguishes_cold_start_elapsed_future_and_unparseable() {
+        let reset_ts = DateTime::parse_from_rfc3339("2026-04-20T12:30:45Z")
+            .unwrap()
+            .timestamp();
+
+        // Legitimate empty cold start
+        assert_eq!(
+            weekly_warmup_cycle_id("", reset_ts - 10_000),
+            Some("initial".to_string())
+        );
+        assert_eq!(
+            weekly_warmup_cycle_id("   ", reset_ts - 10_000),
+            Some("initial".to_string())
+        );
+
+        // Future timestamp (both RFC3339 and slash UTC format) stays gated
+        assert_eq!(
+            weekly_warmup_cycle_id("2026/04/20 12:30:45", reset_ts - 61),
+            None
+        );
+        assert_eq!(
+            weekly_warmup_cycle_id("2026-04-20T12:30:45Z", reset_ts - 61),
+            None
+        );
+
+        // Within 60s buffer or elapsed triggers with cycle timestamp
+        assert_eq!(
+            weekly_warmup_cycle_id("2026/04/20 12:30:45", reset_ts - 60),
+            Some(reset_ts.to_string())
+        );
+        assert_eq!(
+            weekly_warmup_cycle_id("2026-04-20T12:30:45Z", reset_ts + 5),
+            Some(reset_ts.to_string())
+        );
+
+        // Non-empty malformed strings must never trigger premature cold-start warmups
+        assert_eq!(weekly_warmup_cycle_id("2026/99/99 invalid", reset_ts), None);
+        assert_eq!(weekly_warmup_cycle_id("pending", reset_ts), None);
     }
 }

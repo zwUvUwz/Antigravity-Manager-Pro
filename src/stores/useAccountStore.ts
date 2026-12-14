@@ -1,6 +1,10 @@
 import { create } from 'zustand';
-import { Account, ActiveClientsStatus, ModelPriorities } from '../types/account';
+import { Account, ActiveClientsStatus, ModelPriorities, ModelAccessRule } from '../types/account';
 import * as accountService from '../services/accountService';
+import {
+    sanitizeAccountForCache,
+    sanitizeAccountsForCache,
+} from '../utils/accountCacheSanitize';
 
 interface AccountState {
     accounts: Account[];
@@ -13,7 +17,7 @@ interface AccountState {
     fetchAccounts: (silent?: boolean) => Promise<void>;
     fetchCurrentAccount: () => Promise<void>;
     fetchActiveClients: () => Promise<void>;
-    addAccount: (email: string, refreshToken: string) => Promise<void>;
+    addAccount: (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<void>;
     deleteAccount: (accountId: string) => Promise<void>;
     deleteAccounts: (accountIds: string[]) => Promise<void>;
     switchAccount: (accountId: string, targetIde?: string) => Promise<void>;
@@ -22,7 +26,7 @@ interface AccountState {
     reorderAccounts: (accountIds: string[]) => Promise<void>;
 
     // 新增 actions
-    startOAuthLogin: (oauthClientKey?: string) => Promise<void>;
+    startOAuthLogin: (oauthClientKey?: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<void>;
     completeOAuthLogin: () => Promise<void>;
     cancelOAuthLogin: () => Promise<void>;
     importV1Accounts: () => Promise<void>;
@@ -37,6 +41,7 @@ interface AccountState {
     warmUpAccount: (accountId: string) => Promise<string>;
     updateAccountLabel: (accountId: string, label: string) => Promise<void>;
     updateAccountPriority: (accountId: string, priority: number, modelPriorities?: ModelPriorities) => Promise<void>;
+    updateAccountModelAccess: (accountId: string, modelAccess: ModelAccessRule | null) => Promise<void>;
     updateAccountProjectId: (accountId: string, projectId: string) => Promise<void>;
     autoFetchAccountProjectId: (accountId: string) => Promise<string>;
     removeForbiddenModel: (accountId: string, model?: string) => Promise<boolean>;
@@ -52,7 +57,7 @@ const getInitialAccounts = (): Account[] => {
         if (saved) {
             const parsed = JSON.parse(saved);
             if (Array.isArray(parsed) && parsed.length > 0) {
-                return parsed;
+                return sanitizeAccountsForCache(parsed);
             }
         }
     } catch (_) {}
@@ -65,7 +70,7 @@ const getInitialCurrentAccount = (): Account | null => {
         if (saved) {
             const parsed = JSON.parse(saved);
             if (parsed && typeof parsed === 'object') {
-                return parsed;
+                return sanitizeAccountForCache(parsed);
             }
         }
     } catch (_) {}
@@ -85,6 +90,21 @@ const getInitialActiveClients = (): ActiveClientsStatus => {
     return {};
 };
 
+// Coalesce concurrent getActiveClientsStatus IPC calls (e.g. parallel fetchAccounts +
+// fetchCurrentAccount + focus refresh) so macOS Keychain probes are never fanned out concurrently.
+let activeClientsInFlight: Promise<ActiveClientsStatus> | null = null;
+
+function getActiveClientsStatusDeduped(): Promise<ActiveClientsStatus> {
+    if (!activeClientsInFlight) {
+        activeClientsInFlight = accountService
+            .getActiveClientsStatus()
+            .finally(() => {
+                activeClientsInFlight = null;
+            });
+    }
+    return activeClientsInFlight;
+}
+
 export const useAccountStore = create<AccountState>((set, get) => ({
     accounts: getInitialAccounts(),
     currentAccount: getInitialCurrentAccount(),
@@ -100,10 +120,10 @@ export const useAccountStore = create<AccountState>((set, get) => ({
             console.log('[Store] Fetching accounts...');
             const [accounts, activeClients] = await Promise.all([
                 accountService.listAccounts(),
-                accountService.getActiveClientsStatus().catch(() => ({} as ActiveClientsStatus))
+                getActiveClientsStatusDeduped().catch(() => ({} as ActiveClientsStatus))
             ]);
             try {
-                localStorage.setItem(ACCOUNTS_CACHE_KEY, JSON.stringify(accounts));
+                localStorage.setItem(ACCOUNTS_CACHE_KEY, JSON.stringify(sanitizeAccountsForCache(accounts)));
                 localStorage.setItem(ACTIVE_CLIENTS_CACHE_KEY, JSON.stringify(activeClients));
             } catch (_) {}
             set({ accounts, activeClients, ...(silent ? {} : { loading: false }) });
@@ -120,11 +140,11 @@ export const useAccountStore = create<AccountState>((set, get) => ({
         try {
             const [account, activeClients] = await Promise.all([
                 accountService.getCurrentAccount(),
-                accountService.getActiveClientsStatus().catch(() => ({} as ActiveClientsStatus))
+                getActiveClientsStatusDeduped().catch(() => ({} as ActiveClientsStatus))
             ]);
             try {
                 if (account) {
-                    localStorage.setItem(CURRENT_ACCOUNT_CACHE_KEY, JSON.stringify(account));
+                    localStorage.setItem(CURRENT_ACCOUNT_CACHE_KEY, JSON.stringify(sanitizeAccountForCache(account)));
                 } else {
                     localStorage.removeItem(CURRENT_ACCOUNT_CACHE_KEY);
                 }
@@ -138,17 +158,17 @@ export const useAccountStore = create<AccountState>((set, get) => ({
 
     fetchActiveClients: async () => {
         try {
-            const activeClients = await accountService.getActiveClientsStatus();
+            const activeClients = await getActiveClientsStatusDeduped();
             set({ activeClients });
         } catch (error) {
             console.error('[Store] Fetch active clients failed:', error);
         }
     },
 
-    addAccount: async (email: string, refreshToken: string) => {
+    addAccount: async (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => {
         set({ loading: true, error: null });
         try {
-            await accountService.addAccount(email, refreshToken);
+            await accountService.addAccount(email, refreshToken, proxyOptions);
             await get().fetchAccounts();
             set({ loading: false });
         } catch (error) {
@@ -259,10 +279,10 @@ export const useAccountStore = create<AccountState>((set, get) => ({
         }
     },
 
-    startOAuthLogin: async (oauthClientKey?: string) => {
+    startOAuthLogin: async (oauthClientKey?: string, proxyOptions?: accountService.AddAccountProxyOptions) => {
         set({ loading: true, error: null });
         try {
-            await accountService.startOAuthLogin(oauthClientKey);
+            await accountService.startOAuthLogin(oauthClientKey, proxyOptions);
             await get().fetchAccounts();
             set({ loading: false });
         } catch (error) {
@@ -423,9 +443,16 @@ export const useAccountStore = create<AccountState>((set, get) => ({
         const cleanModelPriorities =
             modelPriorities !== undefined
                 ? Object.fromEntries(
-                      Object.entries(modelPriorities).filter(
-                          ([, v]) => typeof v === 'number' && v >= 1 && v <= 100
-                      )
+                      Object.entries(modelPriorities)
+                          .filter(
+                              ([k, v]) =>
+                                  k.trim().length > 0 &&
+                                  typeof v === 'number' &&
+                                  Number.isInteger(v) &&
+                                  v >= 1 &&
+                                  v <= 100
+                          )
+                          .map(([k, v]) => [k.trim().toLowerCase(), v as number])
                   )
                 : undefined;
         set(state => ({
@@ -459,6 +486,21 @@ export const useAccountStore = create<AccountState>((set, get) => ({
                                 }
                               : {}),
                       }
+                    : state.currentAccount,
+        }));
+    },
+
+    updateAccountModelAccess: async (accountId, modelAccess) => {
+        await accountService.updateAccountModelAccess(accountId, modelAccess);
+        set(state => ({
+            accounts: state.accounts.map(account =>
+                account.id === accountId
+                    ? { ...account, model_access: modelAccess || undefined }
+                    : account
+            ),
+            currentAccount:
+                state.currentAccount?.id === accountId
+                    ? { ...state.currentAccount, model_access: modelAccess || undefined }
                     : state.currentAccount,
         }));
     },
