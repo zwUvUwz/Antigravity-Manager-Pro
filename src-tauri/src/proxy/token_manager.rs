@@ -176,6 +176,12 @@ struct QuotaBucketInput {
     reset_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenPoolChannel {
+    ApiProxy,
+    AsarBridge,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProxyToken {
     pub account_id: String,
@@ -215,6 +221,10 @@ pub struct ProxyToken {
     pub is_gcp_tos: bool,
     /// [NEW Issue #3960] 原始未归一化的订阅等级代码 (如 "GCP_GE_PAYGO_TIER")
     pub raw_tier: Option<String>,
+    /// User independently disabled ASAR Zero-Reload Bridge (:8989) for this account
+    pub asar_disabled: bool,
+    /// User independently disabled HTTP API Proxy (:8045) for this account
+    pub api_proxy_disabled: bool,
 }
 
 impl ProxyToken {
@@ -2641,6 +2651,14 @@ impl TokenManager {
             model_quota_windows,
             is_gcp_tos,
             raw_tier,
+            asar_disabled: account
+                .get("asar_disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            api_proxy_disabled: account
+                .get("api_proxy_disabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         }))
     }
 
@@ -3956,12 +3974,33 @@ impl TokenManager {
         target_model: &str,
     ) -> Result<(String, String, String, String, u64), String> {
         let excluded_accounts = HashSet::new();
-        self.get_token_filtered(
+        self.get_token_filtered_for_channel(
             quota_group,
             force_rotate,
             session_id,
             target_model,
             &excluded_accounts,
+            TokenPoolChannel::ApiProxy,
+        )
+        .await
+    }
+
+    pub async fn get_token_for_channel(
+        &self,
+        quota_group: &str,
+        force_rotate: bool,
+        session_id: Option<&str>,
+        target_model: &str,
+        channel: TokenPoolChannel,
+    ) -> Result<(String, String, String, String, u64), String> {
+        let excluded_accounts = HashSet::new();
+        self.get_token_filtered_for_channel(
+            quota_group,
+            force_rotate,
+            session_id,
+            target_model,
+            &excluded_accounts,
+            channel,
         )
         .await
     }
@@ -4079,6 +4118,26 @@ impl TokenManager {
         target_model: &str,
         excluded_accounts: &HashSet<String>,
     ) -> Result<(String, String, String, String, u64), String> {
+        self.get_token_filtered_for_channel(
+            quota_group,
+            force_rotate,
+            session_id,
+            target_model,
+            excluded_accounts,
+            TokenPoolChannel::ApiProxy,
+        )
+        .await
+    }
+
+    pub async fn get_token_filtered_for_channel(
+        &self,
+        quota_group: &str,
+        force_rotate: bool,
+        session_id: Option<&str>,
+        target_model: &str,
+        excluded_accounts: &HashSet<String>,
+        channel: TokenPoolChannel,
+    ) -> Result<(String, String, String, String, u64), String> {
         // [FIX] 检查并处理待重新加载的账号（配额保护同步）
         let pending_reload = crate::proxy::server::take_pending_reload_accounts();
         for account_id in pending_reload {
@@ -4112,6 +4171,7 @@ impl TokenManager {
                 session_id,
                 target_model,
                 excluded_accounts,
+                channel,
             ),
         )
         .await
@@ -4208,6 +4268,7 @@ impl TokenManager {
         session_id: Option<&str>,
         target_model: &str,
         excluded_accounts: &HashSet<String>,
+        channel: TokenPoolChannel,
     ) -> Result<(String, String, String, String, u64), String> {
         let now_ts = chrono::Utc::now().timestamp();
         let mut tokens_snapshot: Vec<ProxyToken> = self
@@ -4225,6 +4286,10 @@ impl TokenManager {
             })
             .collect();
         tokens_snapshot.retain(|token| !excluded_accounts.contains(&token.account_id));
+        tokens_snapshot.retain(|token| match channel {
+            TokenPoolChannel::ApiProxy => !token.api_proxy_disabled,
+            TokenPoolChannel::AsarBridge => !token.asar_disabled,
+        });
         let mut total = tokens_snapshot.len();
         if total == 0 {
             return Err(self.empty_pool_error());
@@ -4535,9 +4600,9 @@ impl TokenManager {
             .map(|cfg| cfg.quota_protection.enabled)
             .unwrap_or(false);
 
-        // ===== [FIX #820] 固定账号模式：优先使用指定账号 =====
+        // ===== [FIX #820] 固定账号模式：优先使用指定账号 (API Proxy :8045 only; ASAR Bridge uses 5-slot pinning) =====
         let preferred_id = self.preferred_account_id.read().await.clone();
-        if !force_rotate {
+        if !force_rotate && channel == TokenPoolChannel::ApiProxy {
             if let Some(ref pref_id) = preferred_id {
                 // 查找优先账号
                 if let Some(preferred_token) = tokens_snapshot
@@ -5136,6 +5201,11 @@ impl TokenManager {
                             // 物理冷却延迟
                             tokio::time::sleep(tokio::time::Duration::from_millis(wait_ms)).await;
 
+                            let any_positive_quota = tokens_snapshot.iter().any(|t| {
+                                !attempted.contains(&t.account_id)
+                                    && Self::has_candidate_quota_admission(t, &normalized_target)
+                            });
+
                             // 重新尝试选择账号
                             let mut retry_token = None;
                             for token in &tokens_snapshot {
@@ -5148,6 +5218,11 @@ impl TokenManager {
                                         .await
                                     || (quota_protection_enabled
                                         && token.protected_models.contains(&normalized_target))
+                                    || (any_positive_quota
+                                        && !Self::has_candidate_quota_admission(
+                                            token,
+                                            &normalized_target,
+                                        ))
                                 {
                                     continue;
                                 }
@@ -6926,17 +7001,32 @@ impl TokenManager {
         let account_id = self
             .email_to_account_id(account_or_email)
             .unwrap_or_else(|| account_or_email.to_string());
+        let now_ts = chrono::Utc::now().timestamp();
         if let Some(mut token) = self.tokens.get_mut(&account_id) {
             if let Some(m) = model {
                 let norm = crate::proxy::common::model_mapping::normalize_to_standard_id(m)
                     .unwrap_or_else(|| m.to_string());
-                token.model_quotas.insert(norm, 0);
-                token.model_quotas.insert(m.to_string(), 0);
                 let m_lower = m.trim().to_lowercase();
-                token.model_quotas.insert(m_lower.clone(), 0);
                 let base_name = crate::proxy::common::model_mapping::strip_tier_suffix(&m_lower);
-                if base_name != m_lower {
-                    token.model_quotas.insert(base_name, 0);
+                for key in [
+                    norm.clone(),
+                    m.to_string(),
+                    m_lower.clone(),
+                    base_name.clone(),
+                ] {
+                    token.model_quotas.insert(key.clone(), 0);
+                    // Clear stale expired reset timestamps so freshly depleted accounts cannot
+                    // immediately self-heal via an old past timestamp on the next selection.
+                    if token
+                        .model_reset_times
+                        .get(&key)
+                        .is_some_and(|&ts| ts <= now_ts)
+                    {
+                        token.model_reset_times.remove(&key);
+                    }
+                    if let Some(windows) = token.model_quota_windows.get_mut(&key) {
+                        windows.retain(|w| w.reset_time.is_some_and(|ts| ts > now_ts));
+                    }
                 }
             }
             tracing::debug!(
@@ -7438,7 +7528,8 @@ impl TokenManager {
                 is_gcp_tos, // 企业或 GCP 客户端自适应开启
                 token_info.id_token,
             )
-            .with_oauth_client_key(token_info.oauth_client_key.clone());
+            .with_oauth_client_key(token_info.oauth_client_key.clone())
+            .with_scope(token_info.scope.clone());
 
             crate::modules::account::upsert_account(email_clone, None, token_data)
         })
@@ -9835,6 +9926,8 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         }
     }
 
@@ -10228,6 +10321,8 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         }
     }
 
@@ -10859,6 +10954,8 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         };
 
         // 账号 2: PRO 订阅，经定时刷新成功上报 Claude 5.5 模型配额
@@ -10899,6 +10996,8 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         };
 
         // 验证辅助函数检测
@@ -11119,6 +11218,8 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         };
 
         std::fs::write(
@@ -11197,6 +11298,8 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         };
 
         manager.tokens.insert(token.account_id.clone(), token);
@@ -12424,6 +12527,25 @@ mod tests {
             Some(0),
             "Raw requested model quota must be reactively updated to 0%"
         );
+
+        // Stale past reset timestamps must be pruned so freshly depleted accounts do not immediately self-heal
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut stale_tok = create_test_token("stale@test.com", Some("PRO"), 1.0, None, Some(100));
+        stale_tok.account_id = "acc_stale_reset".to_string();
+        stale_tok.model_quotas.insert(norm_target.clone(), 100);
+        stale_tok
+            .model_reset_times
+            .insert(norm_target.clone(), now_ts - 600);
+        manager
+            .tokens
+            .insert("acc_stale_reset".to_string(), stale_tok);
+        manager.mark_model_quota_depleted("acc_stale_reset", Some(target_model));
+        let after = manager.tokens.get("acc_stale_reset").unwrap();
+        assert!(!after.model_reset_times.contains_key(&norm_target));
+        assert!(!TokenManager::has_candidate_quota_admission(
+            &after,
+            &norm_target
+        ));
     }
 
     #[test]
@@ -12851,6 +12973,8 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         };
 
         manager.tokens.insert(token.account_id.clone(), token);
@@ -14605,6 +14729,8 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         };
         manager.tokens.insert("acc-active".to_string(), tok);
         let future_reset =
@@ -14686,6 +14812,8 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         };
         manager.tokens.insert("acc-toggle".to_string(), tok);
         manager
@@ -14868,6 +14996,101 @@ mod tests {
             .available_models
             .contains("gemini-pro-orchestrator-g1-pro"));
         assert!(!pro_tok.available_models.contains("gemini-flash-worker-agy"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_channel_filtering_asar_vs_api_proxy() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "antigravity-channel-filter-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let manager = TokenManager::new(tmp_root.clone());
+
+        let mut available = HashSet::new();
+        available.insert("gemini-3.8-flash".to_string());
+        let mut quotas = HashMap::new();
+        quotas.insert("gemini-3.8-flash".to_string(), 100);
+
+        let make_tok = |id: &str, asar_disabled: bool, api_proxy_disabled: bool| {
+            let p = accounts_dir.join(format!("{}.json", id));
+            std::fs::write(&p, serde_json::json!({ "disabled": false }).to_string()).unwrap();
+            ProxyToken {
+                account_id: id.to_string(),
+                priority: 50,
+                model_priorities: HashMap::new(),
+                access_token: format!("tok_{}", id),
+                refresh_token: format!("rt_{}", id),
+                expires_in: 3600,
+                timestamp: chrono::Utc::now().timestamp() + 3600,
+                email: format!("{}@example.com", id),
+                account_path: p,
+                project_id: Some("proj-1".to_string()),
+                subscription_tier: Some("PRO".to_string()),
+                remaining_quota: Some(100),
+                protected_models: HashSet::new(),
+                forbidden_models: HashSet::new(),
+                reset_time: None,
+                weekly_reset_time: None,
+                validation_blocked: false,
+                validation_blocked_until: 0,
+                validation_url: None,
+                model_quotas: quotas.clone(),
+                model_limits: HashMap::new(),
+                available_models: available.clone(),
+                model_metadata: HashMap::new(),
+                model_reset_times: HashMap::new(),
+                model_weekly_reset_times: HashMap::new(),
+                model_quota_windows: HashMap::new(),
+                is_gcp_tos: false,
+                raw_tier: None,
+                asar_disabled,
+                api_proxy_disabled,
+            }
+        };
+
+        // acc_asar_only: allowed in ASAR Bridge, blocked from API Proxy (:8045)
+        // acc_api_only: allowed in API Proxy, blocked from ASAR Bridge (:8989)
+        manager.tokens.insert(
+            "acc_asar_only".to_string(),
+            make_tok("acc_asar_only", false, true),
+        );
+        manager.tokens.insert(
+            "acc_api_only".to_string(),
+            make_tok("acc_api_only", true, false),
+        );
+
+        // Pin preferred_account_id to acc_api_only; API Proxy picks acc_api_only, ASAR Bridge still picks acc_asar_only!
+        manager
+            .set_preferred_account(Some("acc_api_only".to_string()))
+            .await;
+
+        let (_, _, _, picked_api, _) = manager
+            .get_token_for_channel(
+                "gemini",
+                false,
+                None,
+                "gemini-3.8-flash",
+                TokenPoolChannel::ApiProxy,
+            )
+            .await
+            .expect("API Proxy channel must pick acc_api_only");
+        assert_eq!(picked_api, "acc_api_only");
+
+        let (_, _, _, picked_asar, _) = manager
+            .get_token_for_channel(
+                "gemini",
+                false,
+                None,
+                "gemini-3.8-flash",
+                TokenPoolChannel::AsarBridge,
+            )
+            .await
+            .expect("ASAR Bridge channel must pick acc_asar_only");
+        assert_eq!(picked_asar, "acc_asar_only");
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

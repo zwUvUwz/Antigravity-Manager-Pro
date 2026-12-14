@@ -195,6 +195,14 @@ export async function toggleProxyStatus(accountId: string, enable: boolean, reas
     return await invoke('toggle_proxy_status', { accountId, enable, reason });
 }
 
+export async function toggleAccountChannelStatus(
+    accountId: string,
+    channel: 'asar' | 'api_proxy',
+    enable: boolean
+): Promise<void> {
+    return await invoke('toggle_account_channel_status', { accountId, channel, enable });
+}
+
 export async function clearAccountForbidden(accountId: string): Promise<void> {
     return await invoke('clear_account_forbidden', { accountId });
 }

@@ -584,6 +584,12 @@ pub struct Account {
     /// Unix timestamp when the proxy was disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_disabled_at: Option<i64>,
+    /// User independently disabled ASAR Zero-Reload Bridge (:8989) for this account.
+    #[serde(default)]
+    pub asar_disabled: bool,
+    /// User independently disabled HTTP API Proxy (:8045) for this account.
+    #[serde(default)]
+    pub api_proxy_disabled: bool,
     /// 受配额保护禁用的模型列表 [NEW #621]
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub protected_models: HashSet<String>,
@@ -666,6 +672,8 @@ impl Account {
             proxy_disabled: false,
             proxy_disabled_reason: None,
             proxy_disabled_at: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
             protected_models: HashSet::new(),
             forbidden_models: HashSet::new(),
             live_limited_models: HashMap::new(),

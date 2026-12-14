@@ -24,6 +24,8 @@ export interface Account {
     proxy_disabled?: boolean;
     proxy_disabled_reason?: string;
     proxy_disabled_at?: number;
+    asar_disabled?: boolean;
+    api_proxy_disabled?: boolean;
     protected_models?: string[];
     /** 模型级 403 冻结（只影响对应模型，不影响其他模型） */
     forbidden_models?: string[];
@@ -75,6 +77,13 @@ export interface TokenData {
     project_id?: string;
     is_gcp_tos?: boolean;
     oauth_client_key?: string;
+    scope?: string;
+}
+
+export function isMissingAicodeScope(account: Account): boolean {
+    const scope = account.token?.scope?.trim();
+    if (!scope) return false; // unknown until next refresh/login
+    return !scope.includes('googleapis.com/auth/aicode');
 }
 
 export interface QuotaData {

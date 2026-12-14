@@ -543,8 +543,12 @@ pub async fn handle_warmup(
                         || error_text.contains("Resource has been exhausted")
                         || error_text.contains("rate limit")
                         || error_text.contains("RESOURCE_EXHAUSTED");
+                    let is_uberproxy_lockdown =
+                        crate::proxy::upstream::client::is_uberproxy_or_sandbox_lockdown_error(
+                            &error_text,
+                        );
 
-                    if !is_user_location_error && !is_waf_rate_limit {
+                    if !is_user_location_error && !is_waf_rate_limit && !is_uberproxy_lockdown {
                         let resolved_account_id = if !account_id.is_empty() {
                             account_id.clone()
                         } else {

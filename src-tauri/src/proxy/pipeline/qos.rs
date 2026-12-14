@@ -480,6 +480,8 @@ mod tests {
             model_quota_windows: std::collections::HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         };
         let mut acc_b = acc_a.clone();
         acc_b.account_id = "acc_b".to_string();

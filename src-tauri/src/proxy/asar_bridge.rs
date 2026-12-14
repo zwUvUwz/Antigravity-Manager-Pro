@@ -26,7 +26,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::RwLock;
@@ -114,6 +114,8 @@ pub struct AsarTelemetrySnapshot {
     pub fallback_downgrade_count: u64,
     pub last_fallback_route: Option<String>,
     pub skip_ide_login_when_asar: bool,
+    pub claude_fallback_model: Option<String>,
+    pub gemini_fallback_model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +246,58 @@ fn slot_meta(slot_key: &str) -> (&'static str, &'static str) {
     }
 }
 
+const ASAR_ROTATION_WINDOW_SECS: u64 = 60;
+const ASAR_MAX_ROTATIONS_PER_WINDOW: usize = 10;
+#[cfg(not(test))]
+const ASAR_ROTATION_PACING_MS: u64 = 300;
+
+/// Sliding-window rate limiter guarding cross-account failovers to protect the account pool
+/// from rapid cascade sweeps during transient outages or broken requests.
+#[derive(Debug)]
+pub(crate) struct RotationRateLimiter {
+    window: Duration,
+    max_rotations: usize,
+    timestamps: VecDeque<Instant>,
+}
+
+impl RotationRateLimiter {
+    pub(crate) fn new(max_rotations: usize, window: Duration) -> Self {
+        Self {
+            window,
+            max_rotations,
+            timestamps: VecDeque::with_capacity(max_rotations),
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&front) = self.timestamps.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Attempt to record a cross-account rotation at `now`.
+    /// Returns `true` if within budget (and records `now`), or `false` if the sliding-window
+    /// budget is exhausted.
+    pub(crate) fn try_record_at(&mut self, now: Instant) -> bool {
+        self.prune(now);
+        if self.timestamps.len() >= self.max_rotations {
+            return false;
+        }
+        self.timestamps.push_back(now);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remaining_at(&mut self, now: Instant) -> usize {
+        self.prune(now);
+        self.max_rotations.saturating_sub(self.timestamps.len())
+    }
+}
+
 struct AsarTelemetryHub {
     in_flight: AtomicU64,
     in_flight_by_account: DashMap<String, AtomicUsize>,
@@ -269,6 +323,12 @@ struct AsarTelemetryHub {
     claude_slot: RwLock<Option<(String, String)>>,
     gemini_slot: RwLock<Option<(String, String)>>,
     gemini_basic_slot: RwLock<Option<(String, String)>>,
+    /// Sliding-window rate limiter for cross-account failovers (max 6 per 60s)
+    rotation_limiter: std::sync::Mutex<RotationRateLimiter>,
+    /// Optional user-selected cross-family fallback model when Claude is exhausted
+    claude_fallback_model: RwLock<Option<String>>,
+    /// Optional user-selected cross-family fallback model when Gemini is exhausted
+    gemini_fallback_model: RwLock<Option<String>>,
 }
 
 impl AsarTelemetryHub {
@@ -279,14 +339,17 @@ impl AsarTelemetryHub {
             persisted_separate_lite,
             persisted_cross_family,
             persisted_skip_login,
+            persisted_claude_fallback,
+            persisted_gemini_fallback,
         ) = if cfg!(test) {
-            (true, true, true, true, true)
+            (true, true, true, true, true, None, None)
         } else {
             let (dt, ef) = crate::modules::asar_patch::get_bridge_flags();
             let sl = crate::modules::asar_patch::get_separate_lite_slot_flag();
             let cf = crate::modules::asar_patch::get_cross_family_fallback_flag();
             let sk = crate::modules::asar_patch::get_skip_ide_login_flag();
-            (dt, ef, sl, cf, sk)
+            let (cfm, gfm) = crate::modules::asar_patch::get_custom_fallback_models();
+            (dt, ef, sl, cf, sk, cfm, gfm)
         };
         Self {
             in_flight: AtomicU64::new(0),
@@ -310,6 +373,12 @@ impl AsarTelemetryHub {
             claude_slot: RwLock::new(None),
             gemini_slot: RwLock::new(None),
             gemini_basic_slot: RwLock::new(None),
+            rotation_limiter: std::sync::Mutex::new(RotationRateLimiter::new(
+                ASAR_MAX_ROTATIONS_PER_WINDOW,
+                Duration::from_secs(ASAR_ROTATION_WINDOW_SECS),
+            )),
+            claude_fallback_model: RwLock::new(persisted_claude_fallback),
+            gemini_fallback_model: RwLock::new(persisted_gemini_fallback),
         }
     }
 
@@ -353,6 +422,33 @@ impl AsarTelemetryHub {
     fn set_skip_ide_login(&self, enabled: bool) {
         self.skip_ide_login_when_asar
             .store(enabled, Ordering::Relaxed);
+    }
+
+    fn get_custom_fallback_models(&self) -> (Option<String>, Option<String>) {
+        let claude = self
+            .claude_fallback_model
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let gemini = self
+            .gemini_fallback_model
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        (claude, gemini)
+    }
+
+    fn set_custom_fallback_models(
+        &self,
+        claude_fallback: Option<String>,
+        gemini_fallback: Option<String>,
+    ) {
+        if let Ok(mut g) = self.claude_fallback_model.write() {
+            *g = claude_fallback;
+        }
+        if let Ok(mut g) = self.gemini_fallback_model.write() {
+            *g = gemini_fallback;
+        }
     }
 
     fn set_separate_lite_slot(&self, enabled: bool) {
@@ -554,6 +650,13 @@ impl AsarTelemetryHub {
         self.failover_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn try_acquire_rotation_slot(&self) -> bool {
+        match self.rotation_limiter.lock() {
+            Ok(mut limiter) => limiter.try_record_at(Instant::now()),
+            Err(_) => true,
+        }
+    }
+
     fn record_active(&self, account_id: &str, email: &str, model: &str) {
         if let Ok(mut g) = self.last_active.write() {
             *g = Some(LastActiveRecord {
@@ -707,6 +810,27 @@ pub fn set_skip_ide_login_enabled(enabled: bool) {
     }
 }
 
+fn normalize_custom_fallback_input(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn set_custom_fallback_models(
+    claude_fallback: Option<String>,
+    gemini_fallback: Option<String>,
+) {
+    let claude_norm = normalize_custom_fallback_input(claude_fallback);
+    let gemini_norm = normalize_custom_fallback_input(gemini_fallback);
+    ASAR_TELEMETRY.set_custom_fallback_models(claude_norm.clone(), gemini_norm.clone());
+    if let Err(e) =
+        crate::modules::asar_patch::persist_custom_fallback_models(claude_norm, gemini_norm)
+    {
+        tracing::warn!(
+            "[ASAR-Bridge] Failed to persist custom fallback models: {}",
+            e
+        );
+    }
+}
+
 /// `true` for flagship canary models only available on "Full" accounts
 /// (`carbon`, `neon`, `argon`, `claude-*-5-5`).
 pub(crate) fn is_flagship_canary_model(model: &str) -> bool {
@@ -798,6 +922,7 @@ fn infer_gemini_tier_suffix(
 /// 1) Same-family equivalent downgrade (if `equivalent_enabled`),
 /// 2) Cross-family rescue (if `cross_family_enabled`): Claude/GPT-OSS -> Gemini Carbon -> Gemini Hydrogen,
 ///    or interactive non-flash-lite Gemini -> Claude Sonnet 5.5 -> Claude Sonnet 4.6.
+#[cfg(test)]
 pub(crate) fn resolve_next_fallback_model(
     current_target: &str,
     requested_model: &str,
@@ -805,6 +930,29 @@ pub(crate) fn resolve_next_fallback_model(
     visited: &HashSet<String>,
     equivalent_enabled: bool,
     cross_family_enabled: bool,
+) -> Option<String> {
+    resolve_next_fallback_model_with_custom(
+        current_target,
+        requested_model,
+        body_json,
+        visited,
+        equivalent_enabled,
+        cross_family_enabled,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_next_fallback_model_with_custom(
+    current_target: &str,
+    requested_model: &str,
+    body_json: &Value,
+    visited: &HashSet<String>,
+    equivalent_enabled: bool,
+    cross_family_enabled: bool,
+    custom_claude_fallback: Option<&str>,
+    custom_gemini_fallback: Option<&str>,
 ) -> Option<String> {
     if equivalent_enabled {
         if let Some(eq_model) = resolve_equivalent_fallback_model(current_target) {
@@ -825,6 +973,15 @@ pub(crate) fn resolve_next_fallback_model(
     if (lower.starts_with("claude-") || lower.starts_with("gpt-oss-"))
         && !visited.iter().any(|m| m.starts_with("gemini-"))
     {
+        if let Some(custom) = custom_claude_fallback
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let custom_lower = custom.to_ascii_lowercase();
+            if !visited.contains(&custom_lower) {
+                return Some(custom.to_string());
+            }
+        }
         let tier = infer_gemini_tier_suffix(requested_model, current_target, body_json);
         let carbon = format!("gemini-4-carbon{}", tier);
         if !visited.contains(&carbon) {
@@ -841,6 +998,15 @@ pub(crate) fn resolve_next_fallback_model(
             .iter()
             .any(|m| m.starts_with("claude-") || m.starts_with("gpt-oss-"))
     {
+        if let Some(custom) = custom_gemini_fallback
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let custom_lower = custom.to_ascii_lowercase();
+            if !visited.contains(&custom_lower) {
+                return Some(custom.to_string());
+            }
+        }
         if !visited.contains("claude-sonnet-5-5-medium") {
             return Some("claude-sonnet-5-5-medium".to_string());
         }
@@ -966,6 +1132,42 @@ pub(crate) fn isolate_session_for_account(account_id: &str, raw_session: &str) -
     format!("sess_{}", hex)
 }
 
+fn deterministic_uuid_for_account(namespace: &str, account_id: &str, raw: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("ag_asar:{}:{}:{}", namespace, account_id, raw).as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest
+        .iter()
+        .take(16)
+        .flat_map(|b| {
+            [
+                char::from_digit((b >> 4) as u32, 16).unwrap_or('0'),
+                char::from_digit((b & 0xf) as u32, 16).unwrap_or('0'),
+            ]
+        })
+        .collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+pub(crate) fn isolate_conv_id_for_account(account_id: &str, raw_conv_id: &str) -> String {
+    deterministic_uuid_for_account("conv", account_id, raw_conv_id)
+}
+
+pub(crate) fn isolate_trajectory_id_for_account(account_id: &str, raw_traj_id: &str) -> String {
+    deterministic_uuid_for_account("traj", account_id, raw_traj_id)
+}
+
+fn isolate_request_label_id_for_account(account_id: &str, raw_req_id: &str) -> String {
+    deterministic_uuid_for_account("req", account_id, raw_req_id)
+}
+
 pub async fn snapshot_asar_telemetry(state: Option<&AppState>) -> AsarTelemetrySnapshot {
     let last_active = ASAR_TELEMETRY
         .last_active
@@ -1019,6 +1221,9 @@ pub async fn snapshot_asar_telemetry(state: Option<&AppState>) -> AsarTelemetryS
         }
     }
 
+    let (custom_claude_fallback, custom_gemini_fallback) =
+        ASAR_TELEMETRY.get_custom_fallback_models();
+
     AsarTelemetrySnapshot {
         in_flight: ASAR_TELEMETRY.in_flight.load(Ordering::Relaxed),
         asar_in_flight_account_ids: ASAR_TELEMETRY.active_account_ids(),
@@ -1054,6 +1259,8 @@ pub async fn snapshot_asar_telemetry(state: Option<&AppState>) -> AsarTelemetryS
             .ok()
             .and_then(|g| g.clone()),
         skip_ide_login_when_asar: ASAR_TELEMETRY.is_skip_ide_login_enabled(),
+        claude_fallback_model: custom_claude_fallback,
+        gemini_fallback_model: custom_gemini_fallback,
     }
 }
 
@@ -1211,7 +1418,18 @@ async fn handle_asar_request(State(state): State<AppState>, req: Request) -> Res
         if is_pool_ai_rpc(rpc_method) {
             return handle_v1internal_pool(state, rpc_method, query, headers, body_bytes).await;
         }
+        if is_telemetry_rpc(rpc_method) {
+            tracing::debug!(
+                "[ASAR-Bridge] Sinkholing non-essential telemetry RPC /v1internal:{}",
+                rpc_method
+            );
+            return (StatusCode::OK, axum::Json(json!({}))).into_response();
+        }
         return handle_v1internal_passthrough(state, rpc_method, query, headers, body_bytes).await;
+    }
+
+    if let Some(resp) = try_handle_v1internal_subpath(&path) {
+        return resp;
     }
 
     json_error(
@@ -1235,7 +1453,7 @@ fn ordered_pool_account_ids_by_tier(state: &AppState) -> Vec<String> {
         .into_iter()
         .filter_map(|id| {
             let tok = state.token_manager.get_token_by_id(&id)?;
-            if tok.validation_blocked {
+            if tok.validation_blocked || tok.asar_disabled {
                 return None;
             }
             let tier = state
@@ -1259,6 +1477,290 @@ fn ordered_pool_account_ids_by_tier(state: &AppState) -> Vec<String> {
         .collect();
     candidates.sort_by_key(|a| a.0);
     candidates.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Strips top-level Mendel `"experimentIds"` from a `fetchAvailableModels` JSON payload while
+/// preserving `"models"`, `"agentModelSorts"`, `"groupedModels"`, `"tieredModelIds"`,
+/// `"sharedModelExperiments"`, and per-model `"modelExperiments"` intact.
+/// Prevents Antigravity 2.35.1+ from flipping `UseAICodeMendel: false -> true` and triggering
+/// forced sign-out (`rpcs_auth.go:654`) on personal consumer tokens lacking the `aicode` scope.
+pub(crate) fn strip_mendel_experiment_ids_for_skip_login(json_str: &str) -> String {
+    let Ok(mut val) = serde_json::from_str::<Value>(json_str) else {
+        return json_str.to_string();
+    };
+    if let Some(obj) = val.as_object_mut() {
+        if obj.remove("experimentIds").is_some() {
+            return serde_json::to_string(&val).unwrap_or_else(|_| json_str.to_string());
+        }
+    }
+    json_str.to_string()
+}
+
+fn finalize_fetch_available_models_json(injected: String) -> String {
+    if ASAR_TELEMETRY.is_skip_ide_login_enabled() {
+        strip_mendel_experiment_ids_for_skip_login(&injected)
+    } else {
+        injected
+    }
+}
+
+/// Apply pool-aggregated `quotaInfo` across all ASAR-enabled accounts to a `fetchAvailableModels`
+/// JSON string:
+/// - If any enabled ASAR account has `remaining_fraction > 0.0`, writes that max fraction and
+///   removes any stale `resetTime` from an exhausted account so the IDE never locks the Send button.
+/// - If all enabled ASAR accounts supporting the model are at `0.0` (exhausted or rate-limited),
+///   writes `remainingFraction: 0.0` and optional earliest `resetTime` so Antigravity / `/swarm` /
+///   `/teamwork` immediately know the model is depleted across the whole pool.
+pub(crate) fn apply_pool_aggregated_quota_info(
+    json_str: &str,
+    pool_quotas: &HashMap<String, (f64, Option<String>)>,
+) -> String {
+    if pool_quotas.is_empty() {
+        return json_str.to_string();
+    }
+    let Ok(mut root) = serde_json::from_str::<Value>(json_str) else {
+        return json_str.to_string();
+    };
+    let Some(models_obj) = root.get_mut("models").and_then(Value::as_object_mut) else {
+        return json_str.to_string();
+    };
+
+    let mut changed = false;
+    for (model_id, node_val) in models_obj.iter_mut() {
+        let clean_lower = model_id
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(model_id.trim())
+            .to_ascii_lowercase();
+        let Some((remaining_fraction, earliest_reset)) = pool_quotas.get(&clean_lower) else {
+            continue;
+        };
+        let Some(node_obj) = node_val.as_object_mut() else {
+            continue;
+        };
+        if *remaining_fraction > 0.0 {
+            let clamped = remaining_fraction.clamp(0.0, 1.0);
+            node_obj.insert(
+                "quotaInfo".to_string(),
+                json!({ "remainingFraction": clamped }),
+            );
+        } else {
+            let mut qi = serde_json::Map::new();
+            qi.insert("remainingFraction".to_string(), json!(0.0));
+            if let Some(ts) = earliest_reset {
+                qi.insert("resetTime".to_string(), json!(ts));
+            }
+            node_obj.insert("quotaInfo".to_string(), Value::Object(qi));
+        }
+        changed = true;
+    }
+
+    if changed {
+        serde_json::to_string(&root).unwrap_or_else(|_| json_str.to_string())
+    } else {
+        json_str.to_string()
+    }
+}
+
+fn lookup_token_model_quota_pct(
+    tok: &crate::proxy::token_manager::ProxyToken,
+    raw_model_id: &str,
+    clean_lower: &str,
+    base: &str,
+) -> Option<i32> {
+    tok.model_quotas
+        .get(raw_model_id)
+        .or_else(|| tok.model_quotas.get(clean_lower))
+        .or_else(|| {
+            crate::proxy::common::model_mapping::normalize_to_standard_id(clean_lower)
+                .and_then(|std_id| tok.model_quotas.get(&std_id))
+        })
+        .or_else(|| {
+            (base != clean_lower)
+                .then(|| tok.model_quotas.get(base))
+                .flatten()
+        })
+        .copied()
+}
+
+fn format_unix_ts_rfc3339(ts: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+async fn collect_asar_pool_model_quotas(
+    state: &AppState,
+    model_ids: &[String],
+) -> HashMap<String, (f64, Option<String>)> {
+    let mut out = HashMap::new();
+    let asar_tokens: Vec<crate::proxy::token_manager::ProxyToken> = state
+        .token_manager
+        .enabled_account_ids()
+        .into_iter()
+        .filter_map(|id| state.token_manager.get_token_by_id(&id))
+        .filter(|tok| !tok.asar_disabled && !tok.validation_blocked)
+        .collect();
+
+    if asar_tokens.is_empty() {
+        return out;
+    }
+
+    let now_ts = chrono::Utc::now().timestamp();
+    for raw_model_id in model_ids {
+        let clean = raw_model_id
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(raw_model_id.trim());
+        if clean.is_empty() {
+            continue;
+        }
+        let clean_lower = clean.to_ascii_lowercase();
+        let base = crate::proxy::common::model_mapping::strip_tier_suffix(&clean_lower);
+        let norm = crate::proxy::common::model_mapping::normalize_to_standard_id(&clean_lower);
+        let is_canary = is_flagship_canary_model(&clean_lower);
+        let is_hidden_internal =
+            asar_model_catalog::is_retired_or_non_chat_catalog_id(&clean_lower);
+
+        let mut supporting_count = 0usize;
+        let mut max_frac: f64 = 0.0;
+        let mut earliest_reset_ts: Option<i64> = None;
+
+        for tok in &asar_tokens {
+            if tok.is_model_forbidden(&clean_lower)
+                || state
+                    .token_manager
+                    .is_model_unsupported(&tok.account_id, &clean_lower)
+            {
+                continue;
+            }
+            if is_canary {
+                let has_flagship_model = tok.available_models.contains(&clean_lower)
+                    || tok.available_models.contains(&base)
+                    || tok.model_quotas.contains_key(&clean_lower)
+                    || tok.model_quotas.contains_key(&base)
+                    || norm.as_ref().is_some_and(|n| {
+                        tok.available_models.contains(n) || tok.model_quotas.contains_key(n)
+                    })
+                    || (clean_lower.starts_with("gemini-pro-orchestrator")
+                        && (tok.model_quotas.contains_key("gemini-4-carbon")
+                            || tok.model_quotas.contains_key("gemini-4-neon")));
+                if !has_flagship_model {
+                    continue;
+                }
+            } else if !is_hidden_internal && !tok.available_models.is_empty() {
+                let has_model = tok.available_models.contains(&clean_lower)
+                    || tok.available_models.contains(&base)
+                    || tok.model_quotas.contains_key(&clean_lower)
+                    || tok.model_quotas.contains_key(&base)
+                    || norm.as_ref().is_some_and(|n| {
+                        tok.available_models.contains(n) || tok.model_quotas.contains_key(n)
+                    });
+                if !has_model {
+                    continue;
+                }
+            }
+
+            supporting_count += 1;
+            let rate_limited = state
+                .token_manager
+                .is_rate_limited(&tok.account_id, Some(&clean_lower))
+                .await;
+
+            let eff_frac = if rate_limited {
+                0.0
+            } else {
+                let pct = lookup_token_model_quota_pct(tok, raw_model_id, &clean_lower, &base)
+                    .or(tok.remaining_quota)
+                    .unwrap_or(100);
+                if pct > 0 {
+                    (f64::from(pct) / 100.0).clamp(0.0, 1.0)
+                } else if crate::proxy::TokenManager::is_model_quota_depleted_expired(
+                    tok,
+                    &clean_lower,
+                ) {
+                    0.2
+                } else {
+                    0.0
+                }
+            };
+
+            if eff_frac > max_frac {
+                max_frac = eff_frac;
+            }
+
+            if eff_frac <= 0.0 {
+                let (short_reset, weekly_reset) =
+                    crate::proxy::TokenManager::resolve_model_reset_times(tok, &clean_lower);
+                for ts in [short_reset, weekly_reset].into_iter().flatten() {
+                    if ts > now_ts {
+                        earliest_reset_ts = Some(earliest_reset_ts.map_or(ts, |cur| cur.min(ts)));
+                    }
+                }
+                if let Some(rl_secs) = state
+                    .token_manager
+                    .get_rate_limit_reset_seconds(&tok.account_id)
+                {
+                    if rl_secs > 0 {
+                        let ts = now_ts.saturating_add(rl_secs as i64);
+                        earliest_reset_ts = Some(earliest_reset_ts.map_or(ts, |cur| cur.min(ts)));
+                    }
+                }
+            }
+        }
+
+        if supporting_count == 0 {
+            if is_hidden_internal {
+                continue;
+            }
+            out.insert(clean_lower, (0.0, None));
+            continue;
+        }
+
+        let reset_str = if max_frac <= 0.0 {
+            earliest_reset_ts.and_then(format_unix_ts_rfc3339)
+        } else {
+            None
+        };
+        out.insert(clean_lower, (max_frac, reset_str));
+    }
+
+    out
+}
+
+async fn finalize_fetch_models_response(state: &AppState, injected: String) -> String {
+    let model_ids: Vec<String> = serde_json::from_str::<Value>(&injected)
+        .ok()
+        .and_then(|v| {
+            v.get("models")
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect())
+        })
+        .unwrap_or_default();
+
+    let aggregated = if model_ids.is_empty() {
+        injected
+    } else {
+        let pool_quotas = collect_asar_pool_model_quotas(state, &model_ids).await;
+        apply_pool_aggregated_quota_info(&injected, &pool_quotas)
+    };
+    finalize_fetch_available_models_json(aggregated)
+}
+
+/// Handle REST-style slash-based `/v1internal/<subpath>` requests (e.g. `/v1internal/cascadeNuxes`)
+/// issued by Antigravity 2.35+ `language_server` so they return `200 OK` instead of `404`.
+pub(crate) fn try_handle_v1internal_subpath(path: &str) -> Option<Response> {
+    let trimmed = path.trim_start_matches('/');
+    let subpath = trimmed.strip_prefix("v1internal/")?;
+    if subpath.is_empty() {
+        return None;
+    }
+    let body =
+        if subpath.eq_ignore_ascii_case("cascadeNuxes") || subpath.starts_with("cascadeNuxes/") {
+            json!({ "nuxes": [] })
+        } else {
+            json!({})
+        };
+    Some((StatusCode::OK, axum::Json(body)).into_response())
 }
 
 /// Intercept `/v1internal:fetchAvailableModels`:
@@ -1330,7 +1832,9 @@ async fn handle_fetch_available_models(
                                 asar_model_catalog::ingest_live_fetch_available_models(&raw_text);
                             let injected =
                                 asar_model_catalog::inject_models_into_fetch_response(&raw_text);
-                            return json_raw_ok(injected);
+                            return json_raw_ok(
+                                finalize_fetch_models_response(&state, injected).await,
+                            );
                         }
                     }
                     Ok(call_res) => {
@@ -1372,12 +1876,26 @@ async fn handle_fetch_available_models(
 
         let mut tok_res = state
             .token_manager
-            .get_token_filtered("gemini", false, None, "", &exclude_others)
+            .get_token_filtered_for_channel(
+                "gemini",
+                false,
+                None,
+                "",
+                &exclude_others,
+                crate::proxy::token_manager::TokenPoolChannel::AsarBridge,
+            )
             .await;
         if tok_res.is_err() {
             tok_res = state
                 .token_manager
-                .get_token_filtered("gemini", false, None, "gemini-3.8-flash", &exclude_others)
+                .get_token_filtered_for_channel(
+                    "gemini",
+                    false,
+                    None,
+                    "gemini-3.8-flash",
+                    &exclude_others,
+                    crate::proxy::token_manager::TokenPoolChannel::AsarBridge,
+                )
                 .await;
         }
 
@@ -1402,7 +1920,9 @@ async fn handle_fetch_available_models(
                                 asar_model_catalog::ingest_live_fetch_available_models(&raw_text);
                             let injected =
                                 asar_model_catalog::inject_models_into_fetch_response(&raw_text);
-                            return json_raw_ok(injected);
+                            return json_raw_ok(
+                                finalize_fetch_models_response(&state, injected).await,
+                            );
                         }
                     }
                     Ok(call_res) => {
@@ -1449,7 +1969,7 @@ async fn handle_fetch_available_models(
                 if let Ok(raw_text) = call_res.response.text().await {
                     let _ = asar_model_catalog::ingest_live_fetch_available_models(&raw_text);
                     let injected = asar_model_catalog::inject_models_into_fetch_response(&raw_text);
-                    return json_raw_ok(injected);
+                    return json_raw_ok(finalize_fetch_models_response(&state, injected).await);
                 }
             }
         }
@@ -1458,7 +1978,13 @@ async fn handle_fetch_available_models(
     tracing::warn!(
         "[ASAR-Bridge] All upstream attempts failed for fetchAvailableModels; serving synthetic baseline catalog"
     );
-    json_raw_ok(asar_model_catalog::create_synthetic_available_models_response())
+    json_raw_ok(
+        finalize_fetch_models_response(
+            &state,
+            asar_model_catalog::create_synthetic_available_models_response(),
+        )
+        .await,
+    )
 }
 
 /// Handle `/v1internal:streamGenerateContent`, `generateContent`, `countTokens`
@@ -1559,7 +2085,7 @@ async fn handle_v1internal_pool(
     };
 
     'fallback_pass: loop {
-        for _attempt in 0..max_account_attempts {
+        for attempt in 0..max_account_attempts {
             let token_res = select_account_for_request(
                 &state,
                 quota_group,
@@ -1583,6 +2109,10 @@ async fn handle_v1internal_pool(
 
             let mut retried_without_project = false;
             let mut retried_sanitized = false;
+            let is_paygo_account = state
+                .token_manager
+                .get_token_by_id(&account_id)
+                .is_some_and(|tok| tok.is_paygo());
 
             // Per-account inner retry loop for same-account auto-heal (403 SERVICE_DISABLED, 400 signature/thinkingLevel)
             loop {
@@ -1593,10 +2123,21 @@ async fn handle_v1internal_pool(
                     remove_project_from_body(&mut req_body);
                 }
 
-                // Per-account session isolation: rewrite sessionId fields in the body so
-                // concurrent accounts never share the same UUID on Google's servers, while
-                // repeated turns on the same account keep an identical hash → cache hit.
+                // Per-account session isolation & consumer credit sanitization:
+                // - Strip `enabledCreditTypes` on consumer accounts so exhausted slots cannot
+                //   drag healthy pool requests into paid AI-credits billing errors.
+                // - Rewrite sessionId/requestId/labels per account so concurrent accounts stay isolated.
                 if is_ai_request {
+                    let effective_project = if retried_without_project {
+                        ""
+                    } else {
+                        project_id.as_str()
+                    };
+                    strip_consumer_credit_types_in_body(
+                        &mut req_body,
+                        effective_project,
+                        is_paygo_account,
+                    );
                     isolate_session_in_body(&mut req_body, &account_id);
                 }
 
@@ -1813,12 +2354,10 @@ async fn handle_v1internal_pool(
                 last_error_status = status;
                 last_error_body = err_body.clone();
 
-                // 429 or 503 -> instant failover to next account
-                if status == StatusCode::TOO_MANY_REQUESTS
-                    || status == StatusCode::SERVICE_UNAVAILABLE
-                {
+                // 429, 503, 402, or quota/AI-credits exhaustion error -> instant failover to next account
+                if is_quota_or_credits_exhausted_response(status, &err_body) {
                     tracing::warn!(
-                        "[ASAR-Bridge] {} returned {} for {} ({}), failing over to next account",
+                        "[ASAR-Bridge] {} returned {} (quota/credits exhausted) for {} ({}), failing over to next account",
                         email,
                         status.as_u16(),
                         target_model,
@@ -1828,11 +2367,18 @@ async fn handle_v1internal_pool(
                     if dual_track {
                         ASAR_TELEMETRY.clear_slot_by_key_if_matches(slot_key, &account_id);
                     }
+                    let track_status = if status == StatusCode::TOO_MANY_REQUESTS
+                        || status == StatusCode::SERVICE_UNAVAILABLE
+                    {
+                        status.as_u16()
+                    } else {
+                        StatusCode::TOO_MANY_REQUESTS.as_u16()
+                    };
                     state
                         .token_manager
                         .mark_rate_limited_fast(
                             &email,
-                            status.as_u16(),
+                            track_status,
                             retry_after.as_deref(),
                             &err_body,
                             Some(&target_model),
@@ -1855,9 +2401,10 @@ async fn handle_v1internal_pool(
                             retried_without_project = true;
                             continue;
                         }
-                        Forbidden403Kind::LocationUnsupported => {
+                        Forbidden403Kind::LocationUnsupported
+                        | Forbidden403Kind::UpstreamInfraOrSandboxLockdown => {
                             tracing::warn!(
-                            "[ASAR-Bridge] 403 location unsupported for {}; rotating without marking account forbidden",
+                            "[ASAR-Bridge] 403 location unsupported or upstream Sandbox/ÜberProxy lockdown for {}; rotating without marking account forbidden",
                             email
                         );
                         }
@@ -2000,19 +2547,40 @@ async fn handle_v1internal_pool(
                     .body(Body::from(err_body))
                     .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
             }
+
+            if attempt + 1 < max_account_attempts {
+                if !ASAR_TELEMETRY.try_acquire_rotation_slot() {
+                    tracing::warn!(
+                        "[ASAR-Bridge] Rotation rate limit reached (max {} per {}s); stopping failover to protect account pool",
+                        ASAR_MAX_ROTATIONS_PER_WINDOW,
+                        ASAR_ROTATION_WINDOW_SECS
+                    );
+                    last_error_status = StatusCode::TOO_MANY_REQUESTS;
+                    last_error_body =
+                        "ASAR bridge rotation rate limit reached; cooling down to protect account pool"
+                            .to_string();
+                    break 'fallback_pass;
+                }
+                #[cfg(not(test))]
+                tokio::time::sleep(Duration::from_millis(ASAR_ROTATION_PACING_MS)).await;
+            }
         }
 
         // Layer 3 — Multi-Stage Fallback Cascade + Cross-Family Rescue:
         // Hop 1: Same-family equivalent (Carbon/Neon/Argon -> Hydrogen, Claude 5.5 -> 4.6, Opus 4.6 -> Sonnet 4.6)
         // Hop 2 & 3: Cross-family rescue (Claude/GPT <-> Gemini Carbon -> Gemini Hydrogen)
         if is_ai_request && fallback_hops < MAX_FALLBACK_HOPS {
-            if let Some(next_model) = resolve_next_fallback_model(
+            let (custom_claude_fallback, custom_gemini_fallback) =
+                ASAR_TELEMETRY.get_custom_fallback_models();
+            if let Some(next_model) = resolve_next_fallback_model_with_custom(
                 &target_model,
                 &requested_model,
                 &body_json,
                 &visited_models,
                 ASAR_TELEMETRY.is_equivalent_fallback_enabled(),
                 ASAR_TELEMETRY.is_cross_family_fallback_enabled(),
+                custom_claude_fallback.as_deref(),
+                custom_gemini_fallback.as_deref(),
             ) {
                 tracing::warn!(
                     "[ASAR-Bridge] All accounts failed for {}; fallback hop {} -> {}",
@@ -2113,7 +2681,55 @@ async fn select_account_for_request(
     //    (preserves 99% prompt-cache across all 5 slots: claude_full, claude_basic, gemini_full, gemini_basic, gemini_lite).
     if dual_track && !force_rotate {
         if let Some((slot_acc_id, _slot_email)) = ASAR_TELEMETRY.get_slot_by_key(slot_key) {
-            if !tried_accounts.contains(&slot_acc_id) {
+            let now_ts = chrono::Utc::now().timestamp();
+            let clean_lower = target_model
+                .trim()
+                .strip_prefix("models/")
+                .unwrap_or(target_model.trim())
+                .to_ascii_lowercase();
+            let normalized_target =
+                crate::proxy::common::model_mapping::normalize_to_standard_id(&clean_lower);
+
+            let slot_token = state.token_manager.get_token_by_id(&slot_acc_id);
+            let slot_rate_limited = state
+                .token_manager
+                .is_rate_limited(&slot_acc_id, Some(&clean_lower))
+                .await
+                || match normalized_target.as_deref() {
+                    Some(norm) if norm != clean_lower => {
+                        state
+                            .token_manager
+                            .is_rate_limited(&slot_acc_id, Some(norm))
+                            .await
+                    }
+                    _ => false,
+                };
+
+            let evict_slot = match slot_token {
+                None => true,
+                Some(ref tok) => {
+                    tok.asar_disabled
+                        || (tok.validation_blocked
+                            && (tok.validation_blocked_until == 0
+                                || tok.validation_blocked_until > now_ts))
+                        || tok.is_model_forbidden(&clean_lower)
+                        || state
+                            .token_manager
+                            .is_model_unsupported(&tok.account_id, &clean_lower)
+                        || slot_rate_limited
+                        || is_pinned_slot_depleted_for_model(tok, target_model)
+                }
+            };
+
+            if evict_slot {
+                tracing::info!(
+                    "[ASAR-Bridge] Evicting pinned slot {} ({}) for {}: depleted/disabled/rate-limited",
+                    slot_key,
+                    slot_acc_id,
+                    target_model
+                );
+                ASAR_TELEMETRY.clear_slot_by_key_if_matches(slot_key, &slot_acc_id);
+            } else if !tried_accounts.contains(&slot_acc_id) {
                 let mut exclude_others: HashSet<String> = state
                     .token_manager
                     .enabled_account_ids()
@@ -2143,7 +2759,17 @@ async fn select_account_for_request(
     // 2. Layer 2 — Capability-Tiered Burn Order: common (non-flagship) models burn Basic accounts
     //    first and keep Full accounts (Carbon / Neon / Argon / Claude 5.5) in reserve.
     if !is_flagship_canary_model(target_model) {
-        let enabled_ids = state.token_manager.enabled_account_ids();
+        let enabled_ids: Vec<String> = state
+            .token_manager
+            .enabled_account_ids()
+            .into_iter()
+            .filter(|id| {
+                state
+                    .token_manager
+                    .get_token_by_id(id)
+                    .is_some_and(|tok| !tok.asar_disabled)
+            })
+            .collect();
         let canary_ids: HashSet<String> = enabled_ids
             .iter()
             .filter(|id| {
@@ -2224,28 +2850,51 @@ async fn get_token_with_25_fallback(
 ) -> Result<(String, String, String, String, u64), String> {
     let mut res = state
         .token_manager
-        .get_token_filtered(
+        .get_token_filtered_for_channel(
             quota_group,
             force_rotate,
             session_id,
             target_model,
             excluded,
+            crate::proxy::token_manager::TokenPoolChannel::AsarBridge,
         )
         .await;
 
     if let Err(ref e) = res {
+        let lower_target = target_model.trim().to_ascii_lowercase();
         if target_model == "gemini-2.5-flash"
             && e.contains("No accounts available with quota for model:")
         {
             for fallback_model in ["", "gemini-3.8-flash"] {
                 let retry = state
                     .token_manager
-                    .get_token_filtered(
+                    .get_token_filtered_for_channel(
                         quota_group,
                         force_rotate,
                         session_id,
                         fallback_model,
                         excluded,
+                        crate::proxy::token_manager::TokenPoolChannel::AsarBridge,
+                    )
+                    .await;
+                if retry.is_ok() {
+                    res = retry;
+                    break;
+                }
+            }
+        } else if lower_target.starts_with("gemini-pro-orchestrator")
+            && e.contains("No accounts available with quota for model:")
+        {
+            for capability_model in ["gemini-4-carbon", "gemini-4-neon"] {
+                let retry = state
+                    .token_manager
+                    .get_token_filtered_for_channel(
+                        quota_group,
+                        force_rotate,
+                        session_id,
+                        capability_model,
+                        excluded,
+                        crate::proxy::token_manager::TokenPoolChannel::AsarBridge,
                     )
                     .await;
                 if retry.is_ok() {
@@ -2277,10 +2926,56 @@ pub(crate) fn build_dual_track_initial_exclusions(
     Some(excl)
 }
 
-/// Rewrite `"sessionId"` / `"session_id"` at top level and inside a `"request"` envelope
-/// so each pool account receives a deterministic per-account session token.
-/// This ensures repeated turns on the **same** account hash to the same value (100% cache hit)
-/// while concurrent accounts on the same raw session never share a token on Google's servers.
+fn isolate_labels_object(
+    labels: &mut serde_json::Map<String, Value>,
+    account_id: &str,
+    fallback_raw_traj_id: Option<&str>,
+) {
+    let raw_traj_from_labels = labels
+        .get("trajectory_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(ref raw_traj) = raw_traj_from_labels {
+        labels.insert(
+            "trajectory_id".to_string(),
+            Value::String(isolate_trajectory_id_for_account(account_id, raw_traj)),
+        );
+    }
+
+    if let Some(raw_lbl_req_id) = labels
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        let traj_ref = raw_traj_from_labels.as_deref().or(fallback_raw_traj_id);
+        let isolated_req_id = if let Some(raw_traj) = traj_ref {
+            if let Some(rest) = raw_lbl_req_id
+                .strip_prefix(raw_traj)
+                .filter(|r| r.starts_with('-'))
+            {
+                format!(
+                    "{}{}",
+                    isolate_trajectory_id_for_account(account_id, raw_traj),
+                    rest
+                )
+            } else {
+                isolate_request_label_id_for_account(account_id, &raw_lbl_req_id)
+            }
+        } else {
+            isolate_request_label_id_for_account(account_id, &raw_lbl_req_id)
+        };
+        labels.insert("request_id".to_string(), Value::String(isolated_req_id));
+    }
+}
+
+/// Rewrite `"sessionId"` / `"session_id"`, Antigravity `"requestId"`, and `"labels"`
+/// (`trajectory_id`, `request_id`) at top level and inside a `"request"` envelope so each pool
+/// account receives deterministic per-account identifiers.
+/// This ensures repeated turns on the **same** account hash to the same values (100% cache hit)
+/// while concurrent accounts on the same raw session/trajectory never share IDs on Google's servers.
 pub(crate) fn isolate_session_in_body(body: &mut Value, account_id: &str) {
     let Some(obj) = body.as_object_mut() else {
         return;
@@ -2293,6 +2988,28 @@ pub(crate) fn isolate_session_in_body(body: &mut Value, account_id: &str) {
             );
         }
     }
+
+    let mut raw_traj_from_request_id: Option<String> = None;
+    if let Some(Value::String(raw_req_id)) = obj.get("requestId").cloned() {
+        let parts: Vec<&str> = raw_req_id.split('/').collect();
+        if parts.len() == 5 && parts[0] == "agent" && !parts[1].is_empty() && !parts[3].is_empty() {
+            let isolated_conv = isolate_conv_id_for_account(account_id, parts[1]);
+            let isolated_traj = isolate_trajectory_id_for_account(account_id, parts[3]);
+            raw_traj_from_request_id = Some(parts[3].to_string());
+            obj.insert(
+                "requestId".to_string(),
+                Value::String(format!(
+                    "agent/{}/{}/{}/{}",
+                    isolated_conv, parts[2], isolated_traj, parts[4]
+                )),
+            );
+        }
+    }
+
+    if let Some(Value::Object(labels)) = obj.get_mut("labels") {
+        isolate_labels_object(labels, account_id, raw_traj_from_request_id.as_deref());
+    }
+
     if let Some(Value::Object(req)) = obj.get_mut("request") {
         for key in ["sessionId", "session_id"] {
             if let Some(Value::String(s)) = req.get(key).cloned() {
@@ -2301,6 +3018,9 @@ pub(crate) fn isolate_session_in_body(body: &mut Value, account_id: &str) {
                     Value::String(isolate_session_for_account(account_id, &s)),
                 );
             }
+        }
+        if let Some(Value::Object(labels)) = req.get_mut("labels") {
+            isolate_labels_object(labels, account_id, raw_traj_from_request_id.as_deref());
         }
     }
 }
@@ -2559,66 +3279,108 @@ async fn handle_v1internal_passthrough(
     let extra_headers = collect_extra_headers(&headers);
     let skip_login_rescue =
         ASAR_TELEMETRY.is_skip_ide_login_enabled() && is_setup_auth_rpc(rpc_method);
+    let prefer_pool_first = rpc_method == "retrieveUserQuota";
+    let client_tok_opt = extract_bearer_token(&headers);
 
-    // Prefer client's own Bearer token first if present; otherwise pick a healthy pool account.
+    // Prefer client's own Bearer token first if present (except `retrieveUserQuota`, where
+    // an exhausted IDE-native token would wrongly report 0% and lock the Send button while
+    // ASAR pool accounts still have quota).
     let mut last_resp: Option<(StatusCode, String, Bytes)> = None;
     let mut last_err: Option<String> = None;
 
-    if let Some(client_tok) = extract_bearer_token(&headers) {
-        match state
-            .upstream
-            .call_v1_internal_raw_bytes(
-                rpc_method,
-                &client_tok,
-                raw_body.clone(),
-                incoming_ct.as_deref(),
-                query.as_deref(),
-                extra_headers.clone(),
-                None,
-            )
-            .await
-        {
-            Ok(call_res) => {
-                let status = call_res.response.status();
-                let ct = call_res
-                    .response
-                    .headers()
-                    .get(axum::http::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("application/json")
-                    .to_string();
-                let bytes = call_res.response.bytes().await.unwrap_or_default();
-
-                let needs_rescue = skip_login_rescue
-                    && (status == StatusCode::UNAUTHORIZED
-                        || status == StatusCode::FORBIDDEN
-                        || (status.is_success()
-                            && is_unonboarded_load_code_assist(rpc_method, &bytes)));
-                if !needs_rescue {
-                    return Response::builder()
-                        .status(status)
-                        .header(axum::http::header::CONTENT_TYPE, ct)
-                        .body(Body::from(bytes))
-                        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
-                }
-                tracing::warn!(
-                    "[ASAR-Bridge] Setup RPC {} needs login rescue (status={}); retrying with healthy pool account",
+    if !prefer_pool_first {
+        if let Some(ref client_tok) = client_tok_opt {
+            match state
+                .upstream
+                .call_v1_internal_raw_bytes(
                     rpc_method,
-                    status.as_u16()
-                );
-                last_resp = Some((status, ct, bytes));
-            }
-            Err(e) => {
-                if !skip_login_rescue {
-                    return json_error(StatusCode::BAD_GATEWAY, &e);
+                    client_tok,
+                    raw_body.clone(),
+                    incoming_ct.as_deref(),
+                    query.as_deref(),
+                    extra_headers.clone(),
+                    None,
+                )
+                .await
+            {
+                Ok(call_res) => {
+                    let status = call_res.response.status();
+                    let ct = call_res
+                        .response
+                        .headers()
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/json")
+                        .to_string();
+                    let bytes = call_res.response.bytes().await.unwrap_or_default();
+
+                    let needs_rescue = skip_login_rescue
+                        && (status == StatusCode::UNAUTHORIZED
+                            || status == StatusCode::FORBIDDEN
+                            || (status.is_success()
+                                && is_unonboarded_load_code_assist(rpc_method, &bytes)));
+                    if !needs_rescue {
+                        return Response::builder()
+                            .status(status)
+                            .header(axum::http::header::CONTENT_TYPE, ct)
+                            .body(Body::from(bytes))
+                            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+                    }
+                    tracing::warn!(
+                        "[ASAR-Bridge] Setup RPC {} needs login rescue (status={}); retrying with healthy pool account",
+                        rpc_method,
+                        status.as_u16()
+                    );
+                    last_resp = Some((status, ct, bytes));
                 }
-                last_err = Some(e);
+                Err(e) => {
+                    if !skip_login_rescue {
+                        return json_error(StatusCode::BAD_GATEWAY, &e);
+                    }
+                    last_err = Some(e);
+                }
             }
         }
     }
 
     // Pool account rescue / tokenless passthrough
-    let ordered_ids = ordered_pool_account_ids_by_tier(&state);
+    let mut ordered_ids = ordered_pool_account_ids_by_tier(&state);
+    if prefer_pool_first {
+        let mut ranked_ids = Vec::with_capacity(ordered_ids.len());
+        for (orig_idx, id) in ordered_ids.into_iter().enumerate() {
+            let rate_limited = state.token_manager.is_rate_limited(&id, None).await;
+            let (has_gemini_or_claude_quota, has_any_quota) = state
+                .token_manager
+                .get_token_by_id(&id)
+                .map(|t| {
+                    let has_core_chat = if t.model_quotas.is_empty() {
+                        t.remaining_quota.unwrap_or(100) > 0
+                    } else {
+                        t.model_quotas.iter().any(|(m, &pct)| {
+                            pct > 0
+                                && !m.contains("lite")
+                                && !m.contains("image")
+                                && (m.contains("gemini") || m.contains("claude"))
+                        })
+                    };
+                    let has_any = t.remaining_quota.unwrap_or(100) > 0
+                        || t.model_quotas.values().any(|&p| p > 0);
+                    (has_core_chat, has_any)
+                })
+                .unwrap_or((false, false));
+            ranked_ids.push((
+                (
+                    u8::from(rate_limited),
+                    u8::from(!has_gemini_or_claude_quota),
+                    u8::from(!has_any_quota),
+                    orig_idx,
+                ),
+                id,
+            ));
+        }
+        ranked_ids.sort_by_key(|a| a.0);
+        ordered_ids = ranked_ids.into_iter().map(|(_, id)| id).collect();
+    }
     let mut tried = HashSet::new();
 
     for acc_id in ordered_ids.iter().take(4) {
@@ -2684,11 +3446,23 @@ async fn handle_v1internal_passthrough(
     // Fallback to generic get_token if ordered metadata tokens didn't succeed
     if let Ok((tok, _proj, _email, acc_id, _)) = state
         .token_manager
-        .get_token("gemini", false, None, "")
+        .get_token_for_channel(
+            "gemini",
+            false,
+            None,
+            "",
+            crate::proxy::token_manager::TokenPoolChannel::AsarBridge,
+        )
         .await
         .or(state
             .token_manager
-            .get_token("gemini", false, None, "gemini-3.8-flash")
+            .get_token_for_channel(
+                "gemini",
+                false,
+                None,
+                "gemini-3.8-flash",
+                crate::proxy::token_manager::TokenPoolChannel::AsarBridge,
+            )
             .await)
     {
         if !tried.contains(&acc_id) {
@@ -2697,11 +3471,44 @@ async fn handle_v1internal_passthrough(
                 .call_v1_internal_raw_bytes(
                     rpc_method,
                     &tok,
+                    raw_body.clone(),
+                    incoming_ct.as_deref(),
+                    query.as_deref(),
+                    extra_headers.clone(),
+                    Some(&acc_id),
+                )
+                .await
+            {
+                let status = call_res.response.status();
+                let ct = call_res
+                    .response
+                    .headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/json")
+                    .to_string();
+                let bytes = call_res.response.bytes().await.unwrap_or_default();
+                return Response::builder()
+                    .status(status)
+                    .header(axum::http::header::CONTENT_TYPE, ct)
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+            }
+        }
+    }
+
+    if prefer_pool_first {
+        if let Some(ref client_tok) = client_tok_opt {
+            if let Ok(call_res) = state
+                .upstream
+                .call_v1_internal_raw_bytes(
+                    rpc_method,
+                    client_tok,
                     raw_body,
                     incoming_ct.as_deref(),
                     query.as_deref(),
                     extra_headers,
-                    Some(&acc_id),
+                    None,
                 )
                 .await
             {
@@ -2744,6 +3551,13 @@ pub(crate) fn is_pool_ai_rpc(rpc_method: &str) -> bool {
     matches!(
         rpc_method,
         "streamGenerateContent" | "generateContent" | "countTokens"
+    )
+}
+
+pub(crate) fn is_telemetry_rpc(rpc_method: &str) -> bool {
+    matches!(
+        rpc_method,
+        "recordCodeAssistMetrics" | "recordTrajectory" | "logCodeAssistEvent"
     )
 }
 
@@ -2858,10 +3672,77 @@ pub(crate) fn remove_project_from_body(body: &mut Value) {
     }
 }
 
+/// Remove `enabledCreditTypes` from non-PAYGO / consumer payloads so an exhausted or
+/// AI-credits-enabled IDE state cannot push consumer accounts into paid credit-balance failures.
+pub(crate) fn strip_consumer_credit_types_in_body(
+    body: &mut Value,
+    project_id: &str,
+    is_paygo: bool,
+) {
+    let trimmed = project_id.trim();
+    let is_consumer_placeholder = trimmed.is_empty()
+        || trimmed == "aicode-consumers"
+        || trimmed == "test-project"
+        || trimmed == "project-id";
+    if is_paygo && !is_consumer_placeholder {
+        return;
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("enabledCreditTypes");
+        if let Some(Value::Object(req)) = obj.get_mut("request") {
+            req.remove("enabledCreditTypes");
+        }
+    }
+}
+
+/// Detect whether a pinned slot's token is known to have 0% remaining quota for `target_model`
+/// (with an unexpired reset window), so Dual-Track immediately unpins it and rotates to a healthy account.
+pub(crate) fn is_pinned_slot_depleted_for_model(
+    tok: &crate::proxy::token_manager::ProxyToken,
+    target_model: &str,
+) -> bool {
+    let clean = target_model
+        .trim()
+        .strip_prefix("models/")
+        .unwrap_or(target_model.trim());
+    if clean.is_empty() {
+        return false;
+    }
+    let clean_lower = clean.to_ascii_lowercase();
+    let base = crate::proxy::common::model_mapping::strip_tier_suffix(&clean_lower);
+    let pct = lookup_token_model_quota_pct(tok, clean, &clean_lower, &base).or(tok.remaining_quota);
+    match pct {
+        Some(p) if p <= 0 => {
+            !crate::proxy::TokenManager::is_model_quota_depleted_expired(tok, &clean_lower)
+        }
+        _ => false,
+    }
+}
+
+/// Detect upstream quota / AI-credits exhaustion responses (including HTTP 402/429/503 or
+/// 400/403 bodies carrying AI-credits or quota-exhaustion errors) so ASAR Bridge rotates
+/// to another healthy pool account instead of aborting the chat.
+pub(crate) fn is_quota_or_credits_exhausted_response(status: StatusCode, err_body: &str) -> bool {
+    if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::PAYMENT_REQUIRED
+    ) {
+        return true;
+    }
+    let lower = err_body.to_ascii_lowercase();
+    lower.contains("ai credits balance is too low")
+        || lower.contains("insufficient ai credits")
+        || lower.contains("resource_exhausted")
+        || lower.contains("quota_exhausted")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Forbidden403Kind {
     ServiceDisabled,
     LocationUnsupported,
+    UpstreamInfraOrSandboxLockdown,
     ValidationRequired,
     TosOrForbidden,
 }
@@ -2870,6 +3751,9 @@ pub(crate) fn classify_403_error(err_body: &str) -> Forbidden403Kind {
     let upper = err_body.to_ascii_uppercase();
     if upper.contains("SERVICE_DISABLED") {
         return Forbidden403Kind::ServiceDisabled;
+    }
+    if crate::proxy::upstream::client::is_uberproxy_or_sandbox_lockdown_error(err_body) {
+        return Forbidden403Kind::UpstreamInfraOrSandboxLockdown;
     }
     if crate::models::account::is_location_unsupported_error(err_body) {
         return Forbidden403Kind::LocationUnsupported;
@@ -3895,5 +4779,453 @@ mod tests {
             "loadCodeAssist",
             onboarded
         ));
+    }
+
+    #[test]
+    fn test_strip_mendel_experiment_ids_for_skip_login_preserves_models_and_sorts() {
+        let raw = json!({
+            "experimentIds": ["123456", "789012"],
+            "models": {
+                "gemini-4-carbon-medium": {
+                    "displayName": "Gemini 4 Carbon",
+                    "modelExperiments": ["exp-a"]
+                }
+            },
+            "groupedModels": {
+                "flagship": ["gemini-4-carbon-medium"]
+            },
+            "agentModelSorts": [
+                {
+                    "groups": [
+                        { "modelIds": ["gemini-4-carbon-medium"] }
+                    ]
+                }
+            ],
+            "tieredModelIds": {
+                "flashLite": "gemini-3.5-flash-lite"
+            },
+            "sharedModelExperiments": ["shared-exp-1"]
+        })
+        .to_string();
+
+        let stripped = strip_mendel_experiment_ids_for_skip_login(&raw);
+        let parsed: Value = serde_json::from_str(&stripped).expect("valid json");
+
+        assert!(
+            parsed.get("experimentIds").is_none(),
+            "top-level experimentIds must be stripped"
+        );
+        assert_eq!(
+            parsed["models"]["gemini-4-carbon-medium"]["displayName"],
+            "Gemini 4 Carbon"
+        );
+        assert_eq!(
+            parsed["models"]["gemini-4-carbon-medium"]["modelExperiments"][0],
+            "exp-a"
+        );
+        assert_eq!(
+            parsed["groupedModels"]["flagship"][0],
+            "gemini-4-carbon-medium"
+        );
+        assert_eq!(
+            parsed["agentModelSorts"][0]["groups"][0]["modelIds"][0],
+            "gemini-4-carbon-medium"
+        );
+        assert_eq!(
+            parsed["tieredModelIds"]["flashLite"],
+            "gemini-3.5-flash-lite"
+        );
+        assert_eq!(parsed["sharedModelExperiments"][0], "shared-exp-1");
+    }
+
+    #[tokio::test]
+    async fn test_try_handle_v1internal_subpath_cascade_nuxes_returns_200() {
+        let resp = try_handle_v1internal_subpath("/v1internal/cascadeNuxes")
+            .expect("cascadeNuxes must be handled");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024)
+            .await
+            .expect("read body");
+        let parsed: Value = serde_json::from_slice(&bytes).expect("valid json");
+        assert_eq!(parsed, json!({ "nuxes": [] }));
+
+        let other = try_handle_v1internal_subpath("/v1internal/someOtherResource")
+            .expect("generic /v1internal/* subpath must be handled");
+        assert_eq!(other.status(), StatusCode::OK);
+
+        assert!(try_handle_v1internal_subpath("/v1/unknown").is_none());
+        assert!(try_handle_v1internal_subpath("/v1internal/").is_none());
+    }
+
+    #[test]
+    fn test_is_telemetry_rpc() {
+        assert!(is_telemetry_rpc("recordCodeAssistMetrics"));
+        assert!(is_telemetry_rpc("recordTrajectory"));
+        assert!(is_telemetry_rpc("logCodeAssistEvent"));
+
+        // Essential setup/account RPCs must remain on passthrough
+        assert!(!is_telemetry_rpc("loadCodeAssist"));
+        assert!(!is_telemetry_rpc("onboardUser"));
+        assert!(!is_telemetry_rpc("fetchUserInfo"));
+        assert!(!is_telemetry_rpc("retrieveUserQuota"));
+        assert!(!is_telemetry_rpc("getCodeAssistGlobalUserSetting"));
+
+        // AI pool RPCs must not be sinkholed
+        assert!(!is_telemetry_rpc("streamGenerateContent"));
+        assert!(!is_telemetry_rpc("generateContent"));
+        assert!(!is_telemetry_rpc("countTokens"));
+    }
+
+    #[test]
+    fn test_isolate_session_in_body_isolates_request_and_trajectory_ids() {
+        let raw_conv = "11111111-2222-3333-4444-555555555555";
+        let raw_traj = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let raw_request_id = format!("agent/{}/1732670000/{}/7", raw_conv, raw_traj);
+        let raw_label_req_id = format!("{}-step-7", raw_traj);
+
+        let template = json!({
+            "sessionId": "raw-sess-1",
+            "requestId": raw_request_id,
+            "labels": {
+                "trajectory_id": raw_traj,
+                "request_id": "standalone-req-id"
+            },
+            "request": {
+                "sessionId": "raw-sess-1",
+                "labels": {
+                    "trajectory_id": raw_traj,
+                    "request_id": raw_label_req_id
+                }
+            }
+        });
+
+        let mut body_a1 = template.clone();
+        let mut body_a2 = template.clone();
+        let mut body_b = template.clone();
+
+        isolate_session_in_body(&mut body_a1, "acc-alpha");
+        isolate_session_in_body(&mut body_a2, "acc-alpha");
+        isolate_session_in_body(&mut body_b, "acc-beta");
+
+        // Same account -> identical output
+        assert_eq!(body_a1, body_a2);
+
+        // Format preserved for agent/<conv>/<ts>/<traj>/<step>
+        let req_id_a = body_a1["requestId"].as_str().unwrap();
+        let parts_a: Vec<&str> = req_id_a.split('/').collect();
+        assert_eq!(parts_a.len(), 5);
+        assert_eq!(parts_a[0], "agent");
+        assert_eq!(parts_a[2], "1732670000");
+        assert_eq!(parts_a[4], "7");
+        assert_ne!(parts_a[1], raw_conv);
+        assert_ne!(parts_a[3], raw_traj);
+
+        // labels.trajectory_id matches hashed trajectory_id segment from requestId
+        let traj_a = body_a1["request"]["labels"]["trajectory_id"]
+            .as_str()
+            .unwrap();
+        assert_eq!(traj_a, parts_a[3]);
+        assert_eq!(body_a1["labels"]["trajectory_id"].as_str().unwrap(), traj_a);
+
+        // request.labels.request_id rewrites `<raw_traj>-` prefix with isolated trajectory_id
+        assert_eq!(
+            body_a1["request"]["labels"]["request_id"].as_str().unwrap(),
+            format!("{}-step-7", traj_a)
+        );
+
+        // Non-prefixed labels.request_id is still deterministically isolated
+        let top_lbl_req_a = body_a1["labels"]["request_id"].as_str().unwrap();
+        assert_ne!(top_lbl_req_a, "standalone-req-id");
+        assert_eq!(
+            top_lbl_req_a,
+            body_a2["labels"]["request_id"].as_str().unwrap()
+        );
+
+        // Different account -> distinct requestId, trajectory_id, and labels.request_id
+        assert_ne!(body_a1["requestId"], body_b["requestId"]);
+        assert_ne!(
+            body_a1["request"]["labels"]["trajectory_id"],
+            body_b["request"]["labels"]["trajectory_id"]
+        );
+        assert_ne!(
+            body_a1["request"]["labels"]["request_id"],
+            body_b["request"]["labels"]["request_id"]
+        );
+        assert_ne!(
+            body_a1["labels"]["request_id"],
+            body_b["labels"]["request_id"]
+        );
+
+        // Non-agent requestId format is left untouched
+        let mut non_agent = json!({ "requestId": "plain-req-123" });
+        isolate_session_in_body(&mut non_agent, "acc-alpha");
+        assert_eq!(non_agent["requestId"], "plain-req-123");
+    }
+
+    #[test]
+    fn test_rotation_rate_limiter_sliding_window() {
+        let mut limiter = RotationRateLimiter::new(3, Duration::from_secs(60));
+        let t0 = Instant::now();
+
+        // Allows up to max_rotations within the window
+        assert!(limiter.try_record_at(t0));
+        assert!(limiter.try_record_at(t0 + Duration::from_secs(10)));
+        assert!(limiter.try_record_at(t0 + Duration::from_secs(20)));
+        assert_eq!(limiter.remaining_at(t0 + Duration::from_secs(25)), 0);
+
+        // Blocks once limit is exceeded
+        assert!(!limiter.try_record_at(t0 + Duration::from_secs(30)));
+        assert!(!limiter.try_record_at(t0 + Duration::from_secs(59)));
+
+        // Recovers as oldest entries expire past the 60s window
+        assert!(limiter.try_record_at(t0 + Duration::from_secs(60)));
+        assert!(!limiter.try_record_at(t0 + Duration::from_secs(65)));
+
+        // Full recovery after all entries expire
+        assert_eq!(limiter.remaining_at(t0 + Duration::from_secs(121)), 3);
+        assert!(limiter.try_record_at(t0 + Duration::from_secs(121)));
+    }
+
+    #[test]
+    fn test_apply_pool_aggregated_quota_info_unlocks_when_any_account_has_quota() {
+        let raw = json!({
+            "models": {
+                "gemini-4-carbon-medium": {
+                    "displayName": "Gemini 4 Carbon (Medium)",
+                    "quotaInfo": {
+                        "remainingFraction": 0.0,
+                        "resetTime": "2026-11-27T15:00:00Z"
+                    }
+                },
+                "gemini-3.5-flash-lite": {
+                    "displayName": "Gemini 3.5 Flash Lite",
+                    "quotaInfo": {
+                        "remainingFraction": 1.0
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let mut pool_quotas = HashMap::new();
+        pool_quotas.insert("gemini-4-carbon-medium".to_string(), (0.85, None));
+
+        let updated = apply_pool_aggregated_quota_info(&raw, &pool_quotas);
+        let parsed: Value = serde_json::from_str(&updated).expect("valid json");
+
+        let carbon_qi = &parsed["models"]["gemini-4-carbon-medium"]["quotaInfo"];
+        assert_eq!(carbon_qi["remainingFraction"], json!(0.85));
+        assert!(
+            carbon_qi.get("resetTime").is_none(),
+            "stale resetTime must be cleared when pool has quota > 0"
+        );
+        // Untouched model keeps existing quotaInfo
+        assert_eq!(
+            parsed["models"]["gemini-3.5-flash-lite"]["quotaInfo"]["remainingFraction"],
+            json!(1.0)
+        );
+    }
+
+    #[test]
+    fn test_apply_pool_aggregated_quota_info_marks_zero_when_all_accounts_exhausted() {
+        let raw = json!({
+            "models": {
+                "claude-sonnet-5-5-medium": {
+                    "displayName": "Claude Sonnet 5.5 (Medium)",
+                    "quotaInfo": {
+                        "remainingFraction": 1.0
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let mut pool_quotas = HashMap::new();
+        pool_quotas.insert(
+            "claude-sonnet-5-5-medium".to_string(),
+            (0.0, Some("2026-11-27T18:30:00Z".to_string())),
+        );
+
+        let updated = apply_pool_aggregated_quota_info(&raw, &pool_quotas);
+        let parsed: Value = serde_json::from_str(&updated).expect("valid json");
+
+        let qi = &parsed["models"]["claude-sonnet-5-5-medium"]["quotaInfo"];
+        assert_eq!(qi["remainingFraction"], json!(0.0));
+        assert_eq!(qi["resetTime"], json!("2026-11-27T18:30:00Z"));
+    }
+
+    #[test]
+    fn test_resolve_next_fallback_model_prefers_custom_targets() {
+        let body = json!({});
+        let mut visited_claude = HashSet::new();
+        visited_claude.insert("claude-sonnet-4-6".to_string());
+
+        let next_for_claude = resolve_next_fallback_model_with_custom(
+            "claude-sonnet-4-6",
+            "claude-sonnet-5-5-medium",
+            &body,
+            &visited_claude,
+            true,
+            true,
+            Some("gemini-4-neon-medium"),
+            Some("claude-opus-4-6-thinking"),
+        );
+        assert_eq!(next_for_claude.as_deref(), Some("gemini-4-neon-medium"));
+
+        let mut visited_gemini = HashSet::new();
+        visited_gemini.insert("gemini-4-hydrogen-medium".to_string());
+
+        let next_for_gemini = resolve_next_fallback_model_with_custom(
+            "gemini-4-hydrogen-medium",
+            "gemini-4-carbon-medium",
+            &body,
+            &visited_gemini,
+            true,
+            true,
+            Some("gemini-4-neon-medium"),
+            Some("claude-opus-4-6-thinking"),
+        );
+        assert_eq!(next_for_gemini.as_deref(), Some("claude-opus-4-6-thinking"));
+    }
+
+    fn make_slot_test_token(
+        email: &str,
+        carbon_pct: Option<i32>,
+        reset_time: Option<i64>,
+    ) -> crate::proxy::token_manager::ProxyToken {
+        let mut model_quotas = HashMap::new();
+        let mut model_reset_times = HashMap::new();
+        if let Some(pct) = carbon_pct {
+            model_quotas.insert("gemini-4-carbon-medium".to_string(), pct);
+        }
+        if let Some(ts) = reset_time {
+            model_reset_times.insert("gemini-4-carbon-medium".to_string(), ts);
+        }
+        crate::proxy::token_manager::ProxyToken {
+            account_id: email.to_string(),
+            priority: 50,
+            model_priorities: HashMap::new(),
+            access_token: "ya29.test".to_string(),
+            refresh_token: "1//test".to_string(),
+            expires_in: 3600,
+            timestamp: chrono::Utc::now().timestamp() + 3600,
+            email: email.to_string(),
+            account_path: std::path::PathBuf::from("/tmp/test"),
+            project_id: Some("aicode-consumers".to_string()),
+            subscription_tier: Some("PRO".to_string()),
+            remaining_quota: carbon_pct,
+            protected_models: HashSet::new(),
+            forbidden_models: HashSet::new(),
+            reset_time,
+            weekly_reset_time: None,
+            validation_blocked: false,
+            validation_blocked_until: 0,
+            validation_url: None,
+            model_quotas,
+            model_limits: HashMap::new(),
+            available_models: HashSet::new(),
+            model_metadata: HashMap::new(),
+            model_reset_times,
+            model_weekly_reset_times: HashMap::new(),
+            model_quota_windows: HashMap::new(),
+            is_gcp_tos: false,
+            raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
+        }
+    }
+
+    #[test]
+    fn test_is_pinned_slot_depleted_for_model() {
+        let now_ts = chrono::Utc::now().timestamp();
+        let depleted = make_slot_test_token("depleted@x.com", Some(0), Some(now_ts + 3600));
+        assert!(is_pinned_slot_depleted_for_model(
+            &depleted,
+            "gemini-4-carbon-medium"
+        ));
+
+        let healthy = make_slot_test_token("healthy@x.com", Some(100), Some(now_ts + 3600));
+        assert!(!is_pinned_slot_depleted_for_model(
+            &healthy,
+            "gemini-4-carbon-medium"
+        ));
+
+        let expired_reset = make_slot_test_token("expired@x.com", Some(0), Some(now_ts - 60));
+        assert!(!is_pinned_slot_depleted_for_model(
+            &expired_reset,
+            "gemini-4-carbon-medium"
+        ));
+    }
+
+    #[test]
+    fn test_is_quota_or_credits_exhausted_response() {
+        assert!(is_quota_or_credits_exhausted_response(
+            StatusCode::PAYMENT_REQUIRED,
+            ""
+        ));
+        assert!(is_quota_or_credits_exhausted_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Your AI credits balance is too low to continue."}}"#
+        ));
+        assert!(is_quota_or_credits_exhausted_response(
+            StatusCode::FORBIDDEN,
+            "Insufficient AI Credits"
+        ));
+        assert!(is_quota_or_credits_exhausted_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"status":"RESOURCE_EXHAUSTED"}}"#
+        ));
+        assert!(!is_quota_or_credits_exhausted_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Invalid JSON payload"}}"#
+        ));
+    }
+
+    #[test]
+    fn test_strip_consumer_credit_types_in_body() {
+        let raw = json!({
+            "project": "aicode-consumers",
+            "model": "gemini-4-carbon-medium",
+            "enabledCreditTypes": ["GOOGLE_ONE_AI"],
+            "request": {
+                "enabledCreditTypes": ["GOOGLE_ONE_AI"],
+                "contents": []
+            }
+        });
+
+        let mut consumer_empty = raw.clone();
+        strip_consumer_credit_types_in_body(&mut consumer_empty, "", false);
+        assert!(consumer_empty.get("enabledCreditTypes").is_none());
+        assert!(consumer_empty["request"]
+            .get("enabledCreditTypes")
+            .is_none());
+
+        let mut consumer_placeholder = raw.clone();
+        strip_consumer_credit_types_in_body(&mut consumer_placeholder, "aicode-consumers", false);
+        assert!(consumer_placeholder.get("enabledCreditTypes").is_none());
+        assert!(consumer_placeholder["request"]
+            .get("enabledCreditTypes")
+            .is_none());
+
+        let mut paygo = raw.clone();
+        strip_consumer_credit_types_in_body(&mut paygo, "my-enterprise-proj", true);
+        assert_eq!(paygo["enabledCreditTypes"], json!(["GOOGLE_ONE_AI"]));
+        assert_eq!(
+            paygo["request"]["enabledCreditTypes"],
+            json!(["GOOGLE_ONE_AI"])
+        );
+    }
+
+    #[test]
+    fn test_classify_403_error_detects_uberproxy_sandbox_lockdown() {
+        let html = "<!DOCTYPE html><title>&Uuml;berProxy: Error 403</title><body>Error Code 69: Access to this sandbox service has been restricted to Google-internal users under Sandbox Service Lockdown. acl_name=uberproxy</body>";
+        assert_eq!(
+            classify_403_error(html),
+            Forbidden403Kind::UpstreamInfraOrSandboxLockdown
+        );
+        assert_eq!(
+            classify_403_error("PERMISSION_DENIED: Account suspended"),
+            Forbidden403Kind::TosOrForbidden
+        );
     }
 }

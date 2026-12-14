@@ -11,6 +11,31 @@ use tokio::time::{self, Duration};
 static WARMUP_HISTORY: Lazy<Mutex<HashMap<String, i64>>> =
     Lazy::new(|| Mutex::new(load_warmup_history()));
 
+// In-memory backoff for failed warmup attempts so a bad model/endpoint cannot spam every 5 minutes
+static WARMUP_FAILURE_BACKOFF: Lazy<Mutex<HashMap<String, i64>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+const WARMUP_FAILURE_BACKOFF_SECS: i64 = 3600;
+
+fn record_warmup_failure(key: &str, timestamp: i64) {
+    let mut backoff = WARMUP_FAILURE_BACKOFF.lock().unwrap();
+    backoff.insert(key.to_string(), timestamp);
+}
+
+fn clear_warmup_failure(key: &str) {
+    let mut backoff = WARMUP_FAILURE_BACKOFF.lock().unwrap();
+    backoff.remove(key);
+}
+
+fn is_warmup_failure_backed_off(key: &str, now_ts: i64, backoff_secs: i64) -> bool {
+    let backoff = WARMUP_FAILURE_BACKOFF.lock().unwrap();
+    if let Some(&last_fail_ts) = backoff.get(key) {
+        now_ts - last_fail_ts < backoff_secs
+    } else {
+        false
+    }
+}
+
 fn get_warmup_history_path() -> Result<PathBuf, String> {
     let data_dir = account::get_data_dir()?;
     Ok(data_dir.join("warmup_history.json"))
@@ -64,46 +89,76 @@ fn parse_reset_time_ts(s: &str) -> Option<i64> {
     None
 }
 
-/// Select a model to ping for a given group, honoring user's monitored_models preference if available.
+/// Select a real upstream model from `pool_models` to ping for a given group, honoring
+/// any valid model in `monitored_models` that actually exists on the account.
 ///
-/// Fallbacks are fully pool-driven: the newest `gemini-<x.x>-flash-low` from the account's own
-/// quota list, then the bare `gemini-<x.x>-flash`. Never falls back to a hardcoded model id.
+/// Never returns logical group placeholders (such as `"claude"` or `"gemini"`) or retired IDs
+/// absent from `pool_models`, avoiding upstream 404 errors during warmup.
 fn pick_model_for_group(
     group_name: &str,
     bucket_id: &str,
     monitored_models: &[String],
     pool_models: &[String],
 ) -> String {
+    let active_pool: Vec<&str> = pool_models
+        .iter()
+        .map(|s| s.trim())
+        .filter(|m| {
+            !m.is_empty()
+                && !m.to_lowercase().contains("-disabled")
+                && !m.to_lowercase().ends_with("_disabled")
+                && !m.eq_ignore_ascii_case("gemini-flash-worker-agy")
+        })
+        .collect();
+
+    let find_in_pool = |candidate: &str| -> Option<String> {
+        let trimmed = candidate.trim();
+        active_pool
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(trimmed))
+            .map(|m| (*m).to_string())
+    };
+
     let is_3p = bucket_id.to_lowercase().contains("3p")
         || group_name.to_lowercase().contains("claude")
         || group_name.to_lowercase().contains("gpt");
 
     if is_3p {
-        if let Some(m) = monitored_models.iter().find(|m| {
+        for m in monitored_models {
             let l = m.to_lowercase();
-            l.contains("claude") || l.contains("gpt")
-        }) {
-            return m.clone();
+            if l.contains("claude") || l.contains("gpt") {
+                if let Some(actual) = find_in_pool(m) {
+                    return actual;
+                }
+            }
         }
-        // 3P 兜底：同样从当前账号真实拥有的模型中挑选，不再硬编码具体型号
-        pool_models
+        // 3P 兜底：从当前账号真实拥有的激活模型中挑选，绝不发送裸 "claude" 分组占位名
+        active_pool
             .iter()
             .find(|m| {
                 let l = m.to_lowercase();
                 l.contains("claude") || l.contains("gpt")
             })
-            .cloned()
+            .map(|m| (*m).to_string())
             .unwrap_or_default()
     } else {
-        if let Some(m) = monitored_models.iter().find(|m| {
-            let l = m.to_lowercase();
-            l.contains("gemini")
-        }) {
-            return m.clone();
+        for m in monitored_models {
+            if m.to_lowercase().contains("gemini") {
+                if let Some(actual) = find_in_pool(m) {
+                    return actual;
+                }
+            }
         }
-        // Gemini 兜底：取号池最新 flash-low，无 low 档则取无后缀衍生 flash；都没有则返回空串由调用方跳过
-        let pool: std::collections::HashSet<String> = pool_models.iter().cloned().collect();
-        crate::proxy::common::model_gate::pick_background_model(&pool).unwrap_or_default()
+        // Gemini 兜底：取号池最新 flash-low / 无后缀衍生 flash；若无则回退号池首个激活 Gemini 模型
+        let pool_set: std::collections::HashSet<String> =
+            active_pool.iter().map(|m| (*m).to_string()).collect();
+        crate::proxy::common::model_gate::pick_background_model(&pool_set).unwrap_or_else(|| {
+            active_pool
+                .iter()
+                .find(|m| m.to_lowercase().starts_with("gemini-"))
+                .map(|m| (*m).to_string())
+                .unwrap_or_default()
+        })
     }
 }
 
@@ -145,7 +200,7 @@ pub fn start_scheduler(
             let mut tasks_to_run = Vec::new();
 
             for acc in &accounts {
-                if acc.disabled || acc.proxy_disabled || acc.banned {
+                if acc.disabled || acc.proxy_disabled || acc.banned || acc.validation_blocked {
                     continue;
                 }
 
@@ -205,8 +260,14 @@ pub fn start_scheduler(
                                         ),
                                     };
 
-                                    // 6-day cooldown for the same cycle
-                                    if !check_cooldown(&history_key, 6 * 86400) {
+                                    // 6-day cooldown for the same cycle + 1h backoff on previous failure
+                                    if !check_cooldown(&history_key, 6 * 86400)
+                                        && !is_warmup_failure_backed_off(
+                                            &history_key,
+                                            now_ts,
+                                            WARMUP_FAILURE_BACKOFF_SECS,
+                                        )
+                                    {
                                         let pool_models: Vec<String> = fresh_quota
                                             .models
                                             .iter()
@@ -250,7 +311,13 @@ pub fn start_scheduler(
                                 if now_ts >= reset_ts - 60 {
                                     let history_key =
                                         format!("{}:{}:weekly:{}", acc.email, model.name, reset_ts);
-                                    if !check_cooldown(&history_key, 6 * 86400) {
+                                    if !check_cooldown(&history_key, 6 * 86400)
+                                        && !is_warmup_failure_backed_off(
+                                            &history_key,
+                                            now_ts,
+                                            WARMUP_FAILURE_BACKOFF_SECS,
+                                        )
+                                    {
                                         tasks_to_run.push((
                                             acc.id.clone(),
                                             acc.email.clone(),
@@ -297,10 +364,18 @@ pub fn start_scheduler(
 
                         if success {
                             let now = Utc::now().timestamp();
+                            clear_warmup_failure(&history_key);
                             record_warmup_history(&history_key, now);
                             logger::log_info(&format!(
                                 "[WeeklyWarmup] ✅ Successfully started weekly timer for {} @ {}",
                                 model, email
+                            ));
+                        } else {
+                            let now = Utc::now().timestamp();
+                            record_warmup_failure(&history_key, now);
+                            logger::log_warn(&format!(
+                                "[WeeklyWarmup] ⚠️ Warmup failed for {} @ {}, backing off for {}s",
+                                model, email, WARMUP_FAILURE_BACKOFF_SECS
                             ));
                         }
                         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
@@ -385,7 +460,13 @@ pub async fn trigger_warmup_for_account(account: &Account) {
                             }
                         };
 
-                        if !check_cooldown(&history_key, 6 * 86400) {
+                        if !check_cooldown(&history_key, 6 * 86400)
+                            && !is_warmup_failure_backed_off(
+                                &history_key,
+                                now_ts,
+                                WARMUP_FAILURE_BACKOFF_SECS,
+                            )
+                        {
                             let pool_models: Vec<String> =
                                 fresh_quota.models.iter().map(|m| m.name.clone()).collect();
                             let model_to_ping = pick_model_for_group(
@@ -410,12 +491,76 @@ pub async fn trigger_warmup_for_account(account: &Account) {
                             .await;
 
                             if success {
+                                clear_warmup_failure(&history_key);
                                 record_warmup_history(&history_key, now_ts);
+                            } else {
+                                record_warmup_failure(&history_key, now_ts);
                             }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pick_model_for_group_never_returns_bare_group_placeholders() {
+        let monitored = vec!["claude".to_string(), "gemini".to_string()];
+        let pool = vec![
+            "gemini-4-neon-high".to_string(),
+            "claude-sonnet-5-5-medium".to_string(),
+            "claude-opus-5-5-medium".to_string(),
+        ];
+
+        let claude_model =
+            pick_model_for_group("Claude and GPT models", "3p-weekly", &monitored, &pool);
+        assert_ne!(claude_model, "claude");
+        assert!(pool.contains(&claude_model));
+
+        let gemini_model =
+            pick_model_for_group("Gemini Models", "gemini-weekly", &monitored, &pool);
+        assert_ne!(gemini_model, "gemini");
+        assert_eq!(gemini_model, "gemini-4-neon-high");
+    }
+
+    #[test]
+    fn test_pick_model_for_group_honors_present_monitored_and_skips_retired() {
+        let pool = vec![
+            "gemini-4-neon-high".to_string(),
+            "claude-opus-5-5-medium".to_string(),
+        ];
+
+        let explicit = pick_model_for_group(
+            "Claude and GPT models",
+            "3p-weekly",
+            &["claude-opus-5-5-medium".to_string()],
+            &pool,
+        );
+        assert_eq!(explicit, "claude-opus-5-5-medium");
+
+        let fallback_gemini = pick_model_for_group(
+            "Gemini Models",
+            "gemini-weekly",
+            &["gemini-3.1-pro-high".to_string()],
+            &pool,
+        );
+        assert_eq!(fallback_gemini, "gemini-4-neon-high");
+    }
+
+    #[test]
+    fn test_warmup_failure_backoff_prevents_5min_spam() {
+        let key = "test_backoff@example.com:3p-weekly:weekly:initial";
+        clear_warmup_failure(key);
+        assert!(!is_warmup_failure_backed_off(key, 10_000, 3600));
+        record_warmup_failure(key, 10_000);
+        assert!(is_warmup_failure_backed_off(key, 10_300, 3600));
+        assert!(!is_warmup_failure_backed_off(key, 13_601, 3600));
+        clear_warmup_failure(key);
+        assert!(!is_warmup_failure_backed_off(key, 10_300, 3600));
     }
 }

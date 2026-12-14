@@ -30,6 +30,8 @@ pub struct TokenResponse {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub id_token: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(skip)]
     pub oauth_client_key: Option<String>,
 }
@@ -828,7 +830,8 @@ pub async fn ensure_fresh_token(
         current_token.is_gcp_tos,
         response.id_token.or(current_token.id_token.clone()), // Use new id_token or keep old one
     )
-    .with_oauth_client_key(oauth_client_key))
+    .with_oauth_client_key(oauth_client_key)
+    .with_scope(response.scope.or_else(|| current_token.scope.clone())))
 }
 
 #[cfg(test)]
@@ -914,5 +917,63 @@ mod tests {
         assert!(!is_transient_exchange_error(Some(
             reqwest::StatusCode::NOT_FOUND
         )));
+    }
+
+    #[test]
+    fn test_token_response_scope_and_token_data_has_aicode_scope() {
+        let json = r#"{
+            "access_token": "ya29.test",
+            "expires_in": 3599,
+            "token_type": "Bearer",
+            "scope": "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/aicode"
+        }"#;
+        let parsed: TokenResponse =
+            serde_json::from_str(json).expect("TokenResponse should deserialize scope");
+        assert_eq!(
+            parsed.scope.as_deref(),
+            Some("openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/aicode")
+        );
+
+        let token_with_aicode = crate::models::TokenData::new(
+            parsed.access_token,
+            "rt".to_string(),
+            parsed.expires_in,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_scope(parsed.scope);
+        assert_eq!(token_with_aicode.has_aicode_scope(), Some(true));
+
+        let token_without_aicode = crate::models::TokenData::new(
+            "ya29.legacy".to_string(),
+            "rt".to_string(),
+            3599,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_scope(Some(
+            "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/cloud-platform".to_string(),
+        ));
+        assert_eq!(token_without_aicode.has_aicode_scope(), Some(false));
+
+        let token_unknown = crate::models::TokenData::new(
+            "ya29.unknown".to_string(),
+            "rt".to_string(),
+            3599,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_scope(Some("   ".to_string()));
+        assert_eq!(token_unknown.scope, None);
+        assert_eq!(token_unknown.has_aicode_scope(), None);
     }
 }

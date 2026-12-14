@@ -217,7 +217,7 @@ pub fn is_model_compliant_with_baseline(model: &str) -> bool {
 
     // 特许放行的官方轻量级与图像专用模型，以及新一代 Gemini 4 Argon / Orchestrator 旗舰模型
     if m.contains("argon")
-        || m == "gemini-pro-orchestrator-g1-pro"
+        || m.starts_with("gemini-pro-orchestrator")
         || m == "gemini-3.1-flash-lite"
         || m == "gemini-3.5-flash-lite"
         || m == "gemini-3.1-flash-image"
@@ -1145,6 +1145,12 @@ fn extract_gemini_codename_with_version(model_name: &str) -> Option<(String, Str
     if lower.contains("argon") || stripped == "gemini-pro-orchestrator-g1-pro" {
         return Some(("4".to_string(), "argon".to_string()));
     }
+    if stripped.starts_with("gemini-pro-orchestrator") {
+        if lower.contains("neon") {
+            return Some(("4".to_string(), "neon".to_string()));
+        }
+        return Some(("4".to_string(), "carbon".to_string()));
+    }
     None
 }
 
@@ -1655,6 +1661,13 @@ mod tests {
         assert!(is_model_compliant_with_baseline(
             "gemini-pro-orchestrator-g1-pro"
         ));
+        assert!(is_model_compliant_with_baseline("gemini-pro-orchestrator"));
+        assert!(is_model_compliant_with_baseline(
+            "gemini-pro-orchestrator-neon"
+        ));
+        assert!(is_model_compliant_with_baseline(
+            "gemini-pro-orchestrator-argon"
+        ));
         assert!(!is_model_compliant_with_baseline("gemini-flash-worker-agy"));
         assert!(!is_model_compliant_with_baseline("gemini-4-argon-disabled"));
         assert!(!is_model_compliant_with_baseline(
@@ -1970,6 +1983,9 @@ mod tests {
             ("gemini-4-argon-thinking", Some("gemini-4-argon")),
             ("gemini-4-argon", Some("gemini-4-argon")),
             ("gemini-pro-orchestrator-g1-pro", Some("gemini-4-argon")),
+            ("gemini-pro-orchestrator-argon", Some("gemini-4-argon")),
+            ("gemini-pro-orchestrator-neon", Some("gemini-4-neon")),
+            ("gemini-pro-orchestrator", Some("gemini-4-carbon")),
             ("gemini-4-hydrogen-xhigh", Some("gemini-4-hydrogen")),
             ("gemini-4-hydrogen-high", Some("gemini-4-hydrogen")),
             ("gemini-4-hydrogen-medium", Some("gemini-4-hydrogen")),
@@ -2126,6 +2142,8 @@ mod tests {
             model_quota_windows: std::collections::HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         });
 
         let custom = tokio::sync::RwLock::new(std::collections::HashMap::new());

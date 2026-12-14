@@ -160,6 +160,8 @@ export interface AsarTelemetrySnapshot {
     native_current_account_id: string | null;
     equivalent_fallback_enabled?: boolean;
     cross_family_fallback_enabled?: boolean;
+    claude_fallback_model?: string | null;
+    gemini_fallback_model?: string | null;
     fallback_downgrade_count?: number;
     last_fallback_route?: string | null;
     active_slots?: AsarActiveSlot[];
@@ -194,6 +196,16 @@ export async function setAsarEquivalentFallback(enabled: boolean): Promise<AsarT
 
 export async function setAsarCrossFamilyFallback(enabled: boolean): Promise<AsarTelemetrySnapshot> {
     return await invoke<AsarTelemetrySnapshot>('set_asar_cross_family_fallback', { enabled });
+}
+
+export async function setAsarFallbackModels(
+    claudeFallback: string | null,
+    geminiFallback: string | null,
+): Promise<AsarTelemetrySnapshot> {
+    return await invoke<AsarTelemetrySnapshot>('set_asar_fallback_models', {
+        claudeFallback,
+        geminiFallback,
+    });
 }
 
 export async function setAsarSeparateLiteSlot(enabled: boolean): Promise<AsarTelemetrySnapshot> {

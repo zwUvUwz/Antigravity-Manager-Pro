@@ -942,6 +942,7 @@ pub fn run() {
             commands::should_check_updates,
             commands::update_last_check_time,
             commands::toggle_proxy_status,
+            commands::toggle_account_channel_status,
             commands::clear_account_forbidden,
             // Proxy service commands
             commands::proxy::start_proxy_service,
@@ -1112,6 +1113,7 @@ pub fn run() {
             commands::asar::set_asar_dual_track,
             commands::asar::set_asar_equivalent_fallback,
             commands::asar::set_asar_cross_family_fallback,
+            commands::asar::set_asar_fallback_models,
             commands::asar::set_asar_separate_lite_slot,
             commands::asar::set_asar_skip_ide_login,
             commands::asar::reset_asar_slots,

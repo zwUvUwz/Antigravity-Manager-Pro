@@ -549,13 +549,30 @@ pub fn is_sandbox_endpoint(endpoint_or_host: &str) -> bool {
     host.contains("sandbox.googleapis.com")
 }
 
+/// 判断响应体是否为 Google 内部 ÜberProxy / Sandbox Service Lockdown 拦截页（HTML 403）。
+/// 该错误属于沙箱网关权限封锁，与用户账号本身的 ToS/封禁状态无关，严禁因此拉黑账号。
+pub fn is_uberproxy_or_sandbox_lockdown_error(error_body: &str) -> bool {
+    let lower = error_body.to_ascii_lowercase();
+    lower.contains("acl_name=uberproxy")
+        || lower.contains("sandbox service lockdown")
+        || lower.contains("go/service-lockdown")
+        || lower.contains("restricted to google-internal users")
+        || (lower.contains("uberproxy")
+            && (lower.contains("error 403") || lower.contains("error code 69")))
+        || (lower.contains("&uuml;berproxy")
+            && (lower.contains("error 403") || lower.contains("error code 69")))
+}
+
 /// 判断特定端点在特定状态码下是否可重试或回退。
-/// 特别针对 Sandbox 沙箱端点：非美 IP 会返回 400 Bad Request (FAILED_PRECONDITION: User location is not supported)，
-/// 此时必须标记该端点失败并快速回退到主端点。
+/// 特别针对 Sandbox 沙箱端点：
+/// - 非美 IP 会返回 400 Bad Request (FAILED_PRECONDITION: User location is not supported)；
+/// - Google Sandbox Service Lockdown 会返回 403 Forbidden (ÜberProxy HTML)。
+/// 此时必须标记该端点失败并快速回退到主端点 Daily。
 pub fn should_try_next_endpoint_for_url(status: StatusCode, endpoint_url: &str) -> bool {
-    if status == StatusCode::BAD_REQUEST {
-        let host = extract_endpoint_host(endpoint_url);
-        is_sandbox_endpoint(host) || host.contains("sandbox")
+    let host = extract_endpoint_host(endpoint_url);
+    let is_sandbox = is_sandbox_endpoint(host) || host.contains("sandbox");
+    if is_sandbox && (status == StatusCode::BAD_REQUEST || status == StatusCode::FORBIDDEN) {
+        true
     } else {
         should_try_next_endpoint(status)
     }
@@ -951,10 +968,10 @@ impl UpstreamClient {
     }
 
     /// Determine if we should try next endpoint (fallback logic)
+    /// 404 NOT_FOUND (e.g. invalid/retired model id) is a client/model error, NOT an endpoint outage;
+    /// retrying it would poison Daily's health tracker and divert subsequent large requests to Sandbox.
     pub fn should_try_next_endpoint(status: StatusCode) -> bool {
-        status == StatusCode::REQUEST_TIMEOUT
-            || status == StatusCode::NOT_FOUND
-            || status.is_server_error()
+        status == StatusCode::REQUEST_TIMEOUT || status.is_server_error()
     }
 
     /// Determine if we should try next endpoint considering endpoint-specific characteristics.
@@ -1996,8 +2013,9 @@ impl UpstreamClient {
                         }
 
                         // [NEW] 检测 403 错误 (Issue #3074)
-                        // 只要带有项目 Header 且返回 403，我们就尝试降级重试一次
+                        // 只要带有项目 Header 且返回 403，我们就尝试降级重试一次（Sandbox ÜberProxy 403 除外，直接回退到 Daily）
                         if status == StatusCode::FORBIDDEN
+                            && !is_sandbox_endpoint(base_url)
                             && !has_triggered_downgrade
                             && headers.contains_key("x-goog-user-project")
                         {
@@ -2070,7 +2088,9 @@ impl UpstreamClient {
 
                         // 不可重试的错误或已是最后一个端点，直接返回
                         if is_sandbox_endpoint(base_url)
-                            && (status == StatusCode::BAD_REQUEST || status.is_server_error())
+                            && (status == StatusCode::BAD_REQUEST
+                                || status == StatusCode::FORBIDDEN
+                                || status.is_server_error())
                         {
                             self.endpoint_health.mark_failure(base_url);
                         }
@@ -2366,6 +2386,13 @@ impl UpstreamClient {
                             is_effective: false,
                         });
                         continue;
+                    }
+                    if is_sandbox_endpoint(base_url)
+                        && (status == StatusCode::BAD_REQUEST
+                            || status == StatusCode::FORBIDDEN
+                            || status.is_server_error())
+                    {
+                        self.endpoint_health.mark_failure(base_url);
                     }
                     fallback_attempts.push(FallbackAttemptLog {
                         endpoint_name: parse_endpoint_name(base_url).to_string(),
@@ -2898,7 +2925,8 @@ mod tests {
             StatusCode::REQUEST_TIMEOUT,
             "https://cloudcode-pa.googleapis.com/v1internal"
         ));
-        assert!(should_try_next_endpoint_for_url(
+        // 404 NOT_FOUND 不应毒化 Daily 健康状态或触发 Sandbox 回退
+        assert!(!should_try_next_endpoint_for_url(
             StatusCode::NOT_FOUND,
             "https://daily-cloudcode-pa.googleapis.com/v1internal"
         ));
@@ -2907,10 +2935,19 @@ mod tests {
             "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal"
         ));
 
-        // 400 Bad Request：仅在 Sandbox 端点标记为可重试以回退 Prod，非 Sandbox 端点直接终止
+        // 400 / 403：在 Sandbox 端点标记为可重试以回退 Daily（非美地区 400 或 ÜberProxy 403 Lockdown），
+        // 非 Sandbox 端点直接终止
         assert!(should_try_next_endpoint_for_url(
             StatusCode::BAD_REQUEST,
             "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal"
+        ));
+        assert!(should_try_next_endpoint_for_url(
+            StatusCode::FORBIDDEN,
+            "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal"
+        ));
+        assert!(!should_try_next_endpoint_for_url(
+            StatusCode::FORBIDDEN,
+            "https://daily-cloudcode-pa.googleapis.com/v1internal"
         ));
         assert!(!should_try_next_endpoint_for_url(
             StatusCode::BAD_REQUEST,
@@ -2919,6 +2956,15 @@ mod tests {
         assert!(!should_try_next_endpoint_for_url(
             StatusCode::BAD_REQUEST,
             "https://cloudcode-pa.googleapis.com/v1internal"
+        ));
+    }
+
+    #[test]
+    fn test_is_uberproxy_or_sandbox_lockdown_error() {
+        let uberproxy_html = "<html><title>&Uuml;berProxy: Error 403</title><body>Error Code 69: Access to this sandbox service has been restricted to Google-internal users under Sandbox Service Lockdown. go/service-lockdown acl_name=uberproxy</body></html>";
+        assert!(is_uberproxy_or_sandbox_lockdown_error(uberproxy_html));
+        assert!(!is_uberproxy_or_sandbox_lockdown_error(
+            r#"{"error":{"code":403,"message":"PERMISSION_DENIED: Account suspended"}}"#
         ));
     }
 

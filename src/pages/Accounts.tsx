@@ -78,6 +78,7 @@ function Accounts() {
     loading,
     refreshQuota,
     toggleProxyStatus,
+    toggleAccountChannelStatus,
     reorderAccounts,
     warmUpAccounts,
     warmUpAccount,
@@ -603,6 +604,29 @@ function Accounts() {
     }
   };
 
+  const handleToggleChannel = async (
+    accountId: string,
+    channel: "asar" | "api_proxy",
+    enable: boolean,
+  ) => {
+    try {
+      await toggleAccountChannelStatus(accountId, channel, enable);
+      showToast(
+        channel === "asar"
+          ? enable
+            ? t("accounts.toggle_asar_on", "Đã bật ASAR Bridge cho tài khoản này")
+            : t("accounts.toggle_asar_off", "Đã tắt ASAR Bridge cho tài khoản này")
+          : enable
+            ? t("accounts.toggle_api_proxy_on", "Đã bật API Proxy cho tài khoản này")
+            : t("accounts.toggle_api_proxy_off", "Đã tắt API Proxy cho tài khoản này"),
+        "success",
+      );
+    } catch (error) {
+      console.error("[Accounts] Toggle account channel status failed:", error);
+      showToast(`${t("common.error")}: ${error}`, "error");
+    }
+  };
+
   const handleBatchToggleProxy = async (enable: boolean) => {
     if (selectedIds.size === 0) return;
 
@@ -951,14 +975,15 @@ function Accounts() {
       />
 
       {/* 顶部工具栏:搜索、过滤和操作按钮 */}
-      <div className="flex-none flex items-center gap-1.5 min-w-0">
-        {/* 搜索框 - 响应式:大屏显示输入框,小屏显示图标 */}
-        <div className="hidden lg:block flex-none w-36 relative transition-all focus-within:w-44">
-          <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
+      <div className="flex-none flex flex-wrap items-center justify-between gap-2 min-w-0">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          {/* 搜索框 - 响应式:大屏显示输入框,小屏显示图标 */}
+          <div className="hidden lg:block flex-none w-32 xl:w-36 relative transition-all focus-within:w-44">
+          <Search className="absolute left-2.5 top-1/2 transform -translate-y-1/2 w-3.5 h-3.5 text-gray-400" />
           <input
             type="text"
             placeholder={t('accounts.search_placeholder')}
-            className="w-full pl-9 pr-4 py-2 bg-white dark:bg-base-100 text-sm text-gray-900 dark:text-base-content border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent placeholder:text-gray-400 dark:placeholder:text-gray-500"
+            className="w-full pl-8 pr-2.5 py-1.5 bg-white dark:bg-base-100 text-xs text-gray-900 dark:text-base-content border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent placeholder:text-gray-400 dark:placeholder:text-gray-500"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -1023,19 +1048,12 @@ function Accounts() {
           </button>
         </div>
 
-        {/* 过滤按钮组 - 图标化响应式 (min-w-0 可横向滑动，避免挤压右侧操作栏) */}
-        <div
-          className="flex gap-0.5 bg-gray-100/80 dark:bg-base-200 p-1 rounded-xl border border-gray-200/50 dark:border-white/5 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          onWheel={(e) => {
-            if (e.deltaY !== 0) {
-              e.currentTarget.scrollLeft += e.deltaY;
-            }
-          }}
-        >
+        {/* 过滤按钮组 - Tự xuống dòng gọn gàng, không cắt mép */}
+        <div className="flex flex-wrap gap-1 bg-gray-100/80 dark:bg-base-200 p-1 rounded-xl border border-gray-200/50 dark:border-white/5 min-w-0">
           {/* Tất cả */}
           <button
             className={cn(
-              "px-2 py-1 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1 whitespace-nowrap shrink-0",
+              "px-1.5 py-1 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'all'
                 ? "bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm ring-1 ring-black/5"
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
@@ -1045,7 +1063,7 @@ function Accounts() {
           >
             <span className="hidden md:inline">{t('accounts.all')}</span>
             <span className={cn(
-              "px-1.5 py-0.5 rounded-md text-[10px] font-bold transition-colors",
+              "px-1 py-0.5 rounded-md text-[10px] font-bold transition-colors",
               filter === 'all'
                 ? "bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400"
                 : "bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400"
@@ -1057,7 +1075,7 @@ function Accounts() {
           {/* ULTRA (luôn hiển thị trước PRO) */}
           <button
             className={cn(
-              "flex px-2 py-1 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
+              "flex px-1.5 py-1 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'ultra'
                 ? "bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm ring-1 ring-black/5"
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
@@ -1067,7 +1085,7 @@ function Accounts() {
           >
             <span className="hidden md:inline">{t('accounts.ultra')}</span>
             <span className={cn(
-              "px-1.5 py-0.5 rounded-md text-[10px] font-bold transition-colors",
+              "px-1 py-0.5 rounded-md text-[10px] font-bold transition-colors",
               filter === 'ultra'
                 ? "bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400"
                 : "bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400"
@@ -1079,7 +1097,7 @@ function Accounts() {
           {/* PRO */}
           <button
             className={cn(
-              "px-2 py-1 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1 whitespace-nowrap shrink-0",
+              "px-1.5 py-1 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'pro'
                 ? "bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm ring-1 ring-black/5"
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
@@ -1089,7 +1107,7 @@ function Accounts() {
           >
             <span className="hidden md:inline">{t('accounts.pro')}</span>
             <span className={cn(
-              "px-1.5 py-0.5 rounded-md text-[10px] font-bold transition-colors",
+              "px-1 py-0.5 rounded-md text-[10px] font-bold transition-colors",
               filter === 'pro'
                 ? "bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400"
                 : "bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400"
@@ -1102,7 +1120,7 @@ function Accounts() {
           {(filterCounts.enterprise > 0 || filter === 'enterprise') && (
             <button
               className={cn(
-                "flex px-2 py-1 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
+                "flex px-1.5 py-1 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
                 filter === 'enterprise'
                   ? "bg-white dark:bg-base-100 text-emerald-600 dark:text-emerald-400 shadow-sm ring-1 ring-black/5"
                   : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
@@ -1112,7 +1130,7 @@ function Accounts() {
             >
               <span className="hidden md:inline">ENTERPRISE</span>
               <span className={cn(
-                "px-1.5 py-0.5 rounded-md text-[10px] font-bold transition-colors",
+                "px-1 py-0.5 rounded-md text-[10px] font-bold transition-colors",
                 filter === 'enterprise'
                   ? "bg-emerald-100 dark:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400"
                   : "bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400"
@@ -1125,7 +1143,7 @@ function Accounts() {
           {/* MIỄN PHÍ / FREE (luôn hiển thị) */}
           <button
             className={cn(
-              "flex px-2 py-1 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
+              "flex px-1.5 py-1 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'free'
                 ? "bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm ring-1 ring-black/5"
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
@@ -1135,7 +1153,7 @@ function Accounts() {
           >
             <span className="hidden md:inline">{t('accounts.free')}</span>
             <span className={cn(
-              "px-1.5 py-0.5 rounded-md text-[10px] font-bold transition-colors",
+              "px-1 py-0.5 rounded-md text-[10px] font-bold transition-colors",
               filter === 'free'
                 ? "bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400"
                 : "bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400"
@@ -1147,7 +1165,7 @@ function Accounts() {
           {/* Bị Ban / 403 */}
           <button
             className={cn(
-              "flex px-2 py-1 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
+              "flex px-1.5 py-1 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'abnormal'
                 ? "bg-white dark:bg-base-100 text-rose-600 dark:text-rose-400 shadow-sm ring-1 ring-rose-500/20"
                 : filterCounts.abnormal > 0
@@ -1159,7 +1177,7 @@ function Accounts() {
           >
             <span className="hidden md:inline">{t('accounts.filter_abnormal', 'Bị Ban / 403')}</span>
             <span className={cn(
-              "px-1.5 py-0.5 rounded-md text-[10px] font-bold transition-colors",
+              "px-1 py-0.5 rounded-md text-[10px] font-bold transition-colors",
               filter === 'abnormal'
                 ? "bg-rose-100 dark:bg-rose-500/20 text-rose-600 dark:text-rose-400"
                 : filterCounts.abnormal > 0
@@ -1173,7 +1191,7 @@ function Accounts() {
           {/* Need Verify */}
           <button
             className={cn(
-              "flex px-2 py-1 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
+              "flex px-1.5 py-1 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'need_verify'
                 ? "bg-white dark:bg-base-100 text-amber-600 dark:text-amber-400 shadow-sm ring-1 ring-amber-500/20"
                 : filterCounts.need_verify > 0
@@ -1185,7 +1203,7 @@ function Accounts() {
           >
             <span className="hidden md:inline">{t('accounts.filter_need_verify', 'Need Verify')}</span>
             <span className={cn(
-              "px-1.5 py-0.5 rounded-md text-[10px] font-bold transition-colors",
+              "px-1 py-0.5 rounded-md text-[10px] font-bold transition-colors",
               filter === 'need_verify'
                 ? "bg-amber-100 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400"
                 : filterCounts.need_verify > 0
@@ -1195,49 +1213,50 @@ function Accounts() {
               {filterCounts.need_verify}
             </span>
           </button>
+          </div>
         </div>
 
         {/* 操作按钮组 */}
-        <div className="flex items-center gap-1 shrink-0 ml-auto">
+        <div className="flex flex-wrap items-center gap-1.5 ml-auto shrink-0">
           <AddAccountDialog onAdd={handleAddAccount} showText={false} />
 
           {selectedIds.size > 0 && (
             <>
               <button
-                className="px-2 py-2 bg-red-500 text-white text-xs font-medium rounded-lg hover:bg-red-600 transition-colors flex items-center gap-1 shadow-sm shrink-0"
+                className="px-2 py-1.5 bg-red-500 text-white text-xs font-medium rounded-lg hover:bg-red-600 transition-colors flex items-center gap-1 shadow-sm shrink-0"
                 onClick={handleBatchDelete}
                 title={t("accounts.delete_selected", {
                   count: selectedIds.size,
                 })}
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span className="hidden 2xl:inline">
+                <span className="hidden xl:inline">
                   {t("accounts.delete_selected", { count: selectedIds.size })}
                 </span>
               </button>
               <button
-                className="px-2 py-2 bg-orange-500 text-white text-xs font-medium rounded-lg hover:bg-orange-600 transition-colors flex items-center gap-1 shadow-sm shrink-0"
+                className="px-2 py-1.5 bg-orange-500 text-white text-xs font-medium rounded-lg hover:bg-orange-600 transition-colors flex items-center gap-1 shadow-sm shrink-0"
                 onClick={() => handleBatchToggleProxy(false)}
                 title={t("accounts.disable_proxy_selected", {
                   count: selectedIds.size,
                 })}
               >
                 <ToggleLeft className="w-3.5 h-3.5" />
-                <span className="hidden 2xl:inline">
+                <span className="hidden xl:inline">
                   {t("accounts.disable_proxy_selected", {
                     count: selectedIds.size,
                   })}
                 </span>
               </button>
               <button
-                className="px-2 py-2 bg-green-500 text-white text-xs font-medium rounded-lg hover:bg-green-600 transition-colors flex items-center gap-1 shadow-sm shrink-0"
+                className="px-2 py-1.5 bg-green-500 text-white text-xs font-medium rounded-lg hover:bg-green-600 transition-colors flex items-center gap-1 shadow-sm shrink-0"
                 onClick={() => handleBatchToggleProxy(true)}
                 title={t("accounts.enable_proxy_selected", {
                   count: selectedIds.size,
                 })}
               >
                 <ToggleRight className="w-3.5 h-3.5" />
-                <span className="hidden 2xl:inline">
+                <span className="hidden xl:inline">
                   {t("accounts.enable_proxy_selected", {
                     count: selectedIds.size,
                   })}
@@ -1253,7 +1272,7 @@ function Accounts() {
           />
 
           <button
-            className={`px-2 py-2 bg-orange-500 text-white text-xs font-medium rounded-lg hover:bg-orange-600 transition-colors flex items-center gap-1 shadow-sm shrink-0 ${isWarmuping ? "opacity-70 cursor-not-allowed" : ""}`}
+            className={`px-2 py-1.5 bg-orange-500 text-white text-xs font-medium rounded-lg hover:bg-orange-600 transition-colors flex items-center gap-1 shadow-sm shrink-0 whitespace-nowrap ${isWarmuping ? "opacity-70 cursor-not-allowed" : ""}`}
             onClick={() => {
               setWarmupTargetAccountId(null);
               setIsWarmupConfirmOpen(true);
@@ -1268,7 +1287,7 @@ function Accounts() {
             <Sparkles
               className={`w-3.5 h-3.5 ${isWarmuping ? "animate-pulse" : ""}`}
             />
-            <span className="hidden 2xl:inline">
+            <span className="hidden xl:inline">
               {isWarmuping
                 ? t("common.loading")
                 : selectedIds.size > 0
@@ -1280,18 +1299,18 @@ function Accounts() {
           <div className="w-px h-4 bg-gray-200 dark:bg-gray-700 self-center mx-0.5 shrink-0"></div>
 
           <button
-            className="px-2 py-2 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-300 text-xs font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-1 shrink-0"
+            className="px-2 py-1.5 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-300 text-xs font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-1 shrink-0 whitespace-nowrap"
             onClick={handleImportJson}
             title={t("accounts.import_json")}
           >
             <Upload className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">
+            <span className="hidden xl:inline">
               {t("accounts.import_json")}
             </span>
           </button>
 
           <button
-            className="px-2 py-2 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-300 text-xs font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-1 shrink-0"
+            className="px-2 py-1.5 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-300 text-xs font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-1 shrink-0 whitespace-nowrap"
             onClick={handleExport}
             title={
               selectedIds.size > 0
@@ -1300,7 +1319,7 @@ function Accounts() {
             }
           >
             <Download className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">
+            <span className="hidden xl:inline">
               {selectedIds.size > 0
                 ? t("accounts.export_selected", { count: selectedIds.size })
                 : t("common.export")}
@@ -1443,6 +1462,7 @@ function Accounts() {
                     !!accounts.find((a) => a.id === id)?.proxy_disabled,
                   )
                 }
+                onToggleChannel={handleToggleChannel}
                 onReorder={reorderAccounts}
                 onWarmup={handleWarmup}
                 onUpdateLabel={handleUpdateLabel}
@@ -1473,6 +1493,7 @@ function Accounts() {
                   !!accounts.find((a) => a.id === id)?.proxy_disabled,
                 )
               }
+              onToggleChannel={handleToggleChannel}
               onWarmup={handleWarmup}
               onUpdateLabel={handleUpdateLabel}
               onViewError={(id: string) => setErrorAccountId(id)}

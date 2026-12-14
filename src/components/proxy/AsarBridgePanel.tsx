@@ -43,6 +43,7 @@ import {
     setAsarCrossFamilyFallback,
     setAsarDualTrack,
     setAsarEquivalentFallback,
+    setAsarFallbackModels,
     setAsarSeparateLiteSlot,
     setAsarSkipIdeLogin,
     setAsarTerminateProcesses,
@@ -221,6 +222,27 @@ export default function AsarBridgePanel() {
                     : t('proxy.asar.cross_family_off', {
                           defaultValue: 'Đã tắt cứu hộ chéo Claude ↔ Gemini',
                       }),
+                'success',
+            );
+        } catch (error) {
+            showToast(String(error), 'error');
+        } finally {
+            setActionLoading(null);
+        }
+    };
+
+    const handleChangeFallbackModels = async (
+        nextClaudeFallback: string | null,
+        nextGeminiFallback: string | null,
+    ) => {
+        setActionLoading('fallback-models');
+        try {
+            const snap = await setAsarFallbackModels(nextClaudeFallback, nextGeminiFallback);
+            setTelemetry(snap);
+            showToast(
+                t('proxy.asar.fallback_models_saved', {
+                    defaultValue: 'Đã cập nhật model cứu hộ chéo',
+                }),
                 'success',
             );
         } catch (error) {
@@ -1065,6 +1087,83 @@ export default function AsarBridgePanel() {
                                     'Khi hết sạch nick có Carbon / Neon / Claude 5.5, tự chạy đỡ lượt đó qua Hydrogen / Claude 4.6 mà không làm tụt model trên IDE',
                             })}
                         </p>
+                        {telemetry?.cross_family_fallback_enabled !== false && (() => {
+                            const activeModels = catalogModels.filter((m) => m.enabled);
+                            const geminiOptions = activeModels.filter(
+                                (m) =>
+                                    m.id.toLowerCase().startsWith('gemini-') &&
+                                    !m.id.toLowerCase().includes('flash-lite'),
+                            );
+                            const claudeOptions = activeModels.filter((m) => {
+                                const lower = m.id.toLowerCase();
+                                return lower.startsWith('claude-') || lower.startsWith('gpt-');
+                            });
+                            const selectedClaudeFallback = telemetry?.claude_fallback_model ?? '';
+                            const selectedGeminiFallback = telemetry?.gemini_fallback_model ?? '';
+
+                            return (
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pl-9 pt-1">
+                                    <label className="flex flex-col gap-1">
+                                        <span className="text-[11px] font-medium text-gray-600 dark:text-gray-300">
+                                            {t('proxy.asar.claude_fallback_label', {
+                                                defaultValue: 'Khi hết Claude → rơi về:',
+                                            })}
+                                        </span>
+                                        <select
+                                            value={selectedClaudeFallback}
+                                            disabled={actionLoading === 'fallback-models'}
+                                            onChange={(e) =>
+                                                handleChangeFallbackModels(
+                                                    e.target.value || null,
+                                                    selectedGeminiFallback || null,
+                                                )
+                                            }
+                                            className="px-2.5 py-1.5 text-xs border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-base-200 text-gray-800 dark:text-base-content outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                                        >
+                                            <option value="">
+                                                {t('proxy.asar.claude_fallback_auto', {
+                                                    defaultValue: 'Auto (Carbon → Hydrogen)',
+                                                })}
+                                            </option>
+                                            {geminiOptions.map((m) => (
+                                                <option key={m.id} value={m.id}>
+                                                    {m.displayName ? `${m.displayName} (${m.id})` : m.id}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </label>
+                                    <label className="flex flex-col gap-1">
+                                        <span className="text-[11px] font-medium text-gray-600 dark:text-gray-300">
+                                            {t('proxy.asar.gemini_fallback_label', {
+                                                defaultValue: 'Khi hết Gemini → rơi về:',
+                                            })}
+                                        </span>
+                                        <select
+                                            value={selectedGeminiFallback}
+                                            disabled={actionLoading === 'fallback-models'}
+                                            onChange={(e) =>
+                                                handleChangeFallbackModels(
+                                                    selectedClaudeFallback || null,
+                                                    e.target.value || null,
+                                                )
+                                            }
+                                            className="px-2.5 py-1.5 text-xs border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-base-200 text-gray-800 dark:text-base-content outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                                        >
+                                            <option value="">
+                                                {t('proxy.asar.gemini_fallback_auto', {
+                                                    defaultValue: 'Auto (Sonnet 5.5 → 4.6)',
+                                                })}
+                                            </option>
+                                            {claudeOptions.map((m) => (
+                                                <option key={m.id} value={m.id}>
+                                                    {m.displayName ? `${m.displayName} (${m.id})` : m.id}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </label>
+                                </div>
+                            );
+                        })()}
                     </div>
                     {(telemetry?.fallback_downgrade_count ?? 0) > 0 && (
                         <span

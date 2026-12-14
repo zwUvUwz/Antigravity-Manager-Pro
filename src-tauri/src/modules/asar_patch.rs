@@ -21,7 +21,7 @@ const LOCKED_ASAR_MSG: &str = "Không thể ghi đè app.asar do Antigravity IDE
 
 static BRIDGE_PORT: AtomicU16 = AtomicU16::new(DEFAULT_BRIDGE_PORT);
 static BRIDGE_PORT_LOADED: AtomicBool = AtomicBool::new(false);
-static HEARTBEAT_FILE: Lazy<Mutex<Option<File>>> = Lazy::new(|| Mutex::new(None));
+static HEARTBEAT_FILES: Lazy<Mutex<Vec<File>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 fn default_bridge_flag_true() -> bool {
     true
@@ -53,6 +53,12 @@ struct AsarBridgeConfig {
     /// Auto-bootstrap healthy pool credentials and rescue onboarding RPCs when ASAR bridge is active.
     #[serde(default = "default_bridge_flag_true")]
     pub skip_ide_login_when_asar: bool,
+    /// Optional user-configured cross-family fallback model when all Claude accounts are exhausted.
+    #[serde(default)]
+    pub claude_fallback_model: Option<String>,
+    /// Optional user-configured cross-family fallback model when all Gemini accounts are exhausted.
+    #[serde(default)]
+    pub gemini_fallback_model: Option<String>,
 }
 
 impl Default for AsarBridgeConfig {
@@ -65,6 +71,8 @@ impl Default for AsarBridgeConfig {
             cross_family_fallback_enabled: true,
             terminate_processes: true,
             skip_ide_login_when_asar: true,
+            claude_fallback_model: None,
+            gemini_fallback_model: None,
         }
     }
 }
@@ -240,6 +248,35 @@ pub fn persist_skip_ide_login_flag(enabled: bool) -> Result<(), String> {
         return Ok(());
     }
     cfg.skip_ide_login_when_asar = enabled;
+    save_bridge_config(&cfg)
+}
+
+fn normalize_optional_model_name(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Persisted custom cross-family fallback model IDs `(claude_fallback_model, gemini_fallback_model)`.
+pub fn get_custom_fallback_models() -> (Option<String>, Option<String>) {
+    let cfg = load_bridge_config();
+    (
+        normalize_optional_model_name(cfg.claude_fallback_model),
+        normalize_optional_model_name(cfg.gemini_fallback_model),
+    )
+}
+
+/// Persist custom cross-family fallback model IDs without touching other bridge settings.
+pub fn persist_custom_fallback_models(
+    claude_fallback: Option<String>,
+    gemini_fallback: Option<String>,
+) -> Result<(), String> {
+    let mut cfg = load_bridge_config();
+    let claude_norm = normalize_optional_model_name(claude_fallback);
+    let gemini_norm = normalize_optional_model_name(gemini_fallback);
+    if cfg.claude_fallback_model == claude_norm && cfg.gemini_fallback_model == gemini_norm {
+        return Ok(());
+    }
+    cfg.claude_fallback_model = claude_norm;
+    cfg.gemini_fallback_model = gemini_norm;
     save_bridge_config(&cfg)
 }
 
@@ -426,9 +463,10 @@ pub fn apply_smart_patch(data: &mut [u8], proxy_port: u16) -> bool {
         if let Some(rel_idx2) = find_subslice(&data[idx1..], legacy_end) {
             let end_idx = idx1 + rel_idx2 + legacy_end.len();
             let orig_len = end_idx - idx1;
+            let cond_expr = "(globalThis._ag=fs.existsSync((process.env.USERPROFILE||process.env.HOME||'')+'/.antigravity_tools/ag_rot.act')||fs.existsSync((process.env.TEMP||process.env.TMPDIR||'/tmp')+'/ag_rot.act'))";
             let repl_code = format!(
-                "'--api_server_url',\n            (fs.existsSync((process.env.TEMP||process.env.TMPDIR||'/tmp')+'/ag_rot.act')?'{}':'https://generativelanguage.googleapis.com'),\n            '--cloud_code_endpoint',\n            (fs.existsSync((process.env.TEMP||process.env.TMPDIR||'/tmp')+'/ag_rot.act')?'{}':'https://daily-cloudcode-pa.googleapis.com'),\n            '--enable_sidecars',\n        ];\n        /*",
-                target_proxy, target_proxy
+                "'--api_server_url',\n            ({}?'{}':'https://generativelanguage.googleapis.com'),\n            '--cloud_code_endpoint',\n            (globalThis._ag?'{}':'https://daily-cloudcode-pa.googleapis.com'),\n            '--enable_sidecars',\n        ];\n        /*",
+                cond_expr, target_proxy, target_proxy
             );
             if let Some(r_bytes) = pad_js_comment_block(&repl_code, orig_len) {
                 data[idx1..end_idx].copy_from_slice(&r_bytes);
@@ -437,7 +475,9 @@ pub fn apply_smart_patch(data: &mut [u8], proxy_port: u16) -> bool {
         }
     }
 
-    // 2. Antigravity 2.35.1 layout (`// Every LS's base flags... exports.LS_CLOUD_CODE_ENDPOINT = ...;`)
+    // 2. Antigravity 2.35.1+ layout (`// Every LS's base flags... exports.LS_CLOUD_CODE_ENDPOINT = ...;`)
+    // Checks BOTH `~/.antigravity_tools/ag_rot.act` (immune to per-process TEMP overrides such as
+    // `C:\WINDOWS\TEMP`) and `TEMP/TMPDIR/tmp` fallback while fitting cleanly within the 390-byte slot.
     let v235_start = b"// Every LS's base flags. No Electron imports: pure modules use this file.";
     let v235_end = b"exports.LS_CLOUD_CODE_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com';";
     if let Some(idx1) = find_subslice(data, v235_start) {
@@ -445,7 +485,7 @@ pub fn apply_smart_patch(data: &mut [u8], proxy_port: u16) -> bool {
             let end_idx = idx1 + rel_idx2 + v235_end.len();
             let orig_len = end_idx - idx1;
             let repl_code = format!(
-                "Object.defineProperty(exports,\"__esModule\",{{value:true}});exports.baseLsArgs=baseLsArgs;var _e=process.env,_u=require(\"fs\").existsSync((_e.TEMP||_e.TMPDIR||\"/tmp\")+\"/ag_rot.act\")?\"{}\":\"\";exports.LS_API_SERVER_URL=_u||\"https://generativelanguage.googleapis.com\";exports.LS_CLOUD_CODE_ENDPOINT=_u||\"https://daily-cloudcode-pa.googleapis.com\";/*",
+                "exports.__esModule=!0;exports.baseLsArgs=baseLsArgs;var e=process.env,f=require(\"fs\").existsSync,a=\"/ag_rot.act\",u=f((e.USERPROFILE||e.HOME||\"\")+\"/.antigravity_tools\"+a)||f((e.TEMP||e.TMPDIR||\"/tmp\")+a)?\"{}\":\"\";exports.LS_API_SERVER_URL=u||\"https://generativelanguage.googleapis.com\";exports.LS_CLOUD_CODE_ENDPOINT=u||\"https://daily-cloudcode-pa.googleapis.com\";/*",
                 target_proxy
             );
             if let Some(r_bytes) = pad_js_comment_block(&repl_code, orig_len) {
@@ -496,41 +536,63 @@ pub fn apply_fallback_url_patch(data: &mut [u8], proxy_port: u16) -> Result<usiz
     Ok(total)
 }
 
-pub fn heartbeat_file_path() -> PathBuf {
-    std::env::temp_dir().join(HEARTBEAT_FILENAME)
+/// Returns all lock-file locations synchronized for the `ag_rot.act` heartbeat:
+/// 1. `~/.antigravity_tools/ag_rot.act` (shared across processes regardless of per-process `TEMP`)
+/// 2. `std::env::temp_dir()/ag_rot.act` (backwards-compatible TEMP location)
+pub fn heartbeat_file_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(data_dir) = crate::modules::account::get_data_dir() {
+        paths.push(data_dir.join(HEARTBEAT_FILENAME));
+    }
+    let temp_path = std::env::temp_dir().join(HEARTBEAT_FILENAME);
+    if !paths.iter().any(|p| p == &temp_path) {
+        paths.push(temp_path);
+    }
+    paths
 }
 
-/// Starts the `ag_rot.act` heartbeat lock file in temp dir.
-/// On Windows, uses `FILE_FLAG_DELETE_ON_CLOSE` so it is automatically cleaned up on crash/exit.
+pub fn heartbeat_file_path() -> PathBuf {
+    heartbeat_file_paths()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| std::env::temp_dir().join(HEARTBEAT_FILENAME))
+}
+
+/// Starts the `ag_rot.act` heartbeat lock files.
+/// On Windows, uses `FILE_FLAG_DELETE_ON_CLOSE` so they are automatically cleaned up on crash/exit.
 pub fn start_heartbeat(hot_switch: bool) {
     {
-        let mut guard = HEARTBEAT_FILE.lock();
-        if guard.is_none() {
-            let path = heartbeat_file_path();
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(true).create(true).truncate(true);
-
-            #[cfg(target_os = "windows")]
-            {
-                const FILE_SHARE_READ: u32 = 0x00000001;
-                const FILE_SHARE_WRITE: u32 = 0x00000002;
-                const FILE_SHARE_DELETE: u32 = 0x00000004;
-                const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
-                opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-                opts.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
-            }
-
-            match opts.open(&path) {
-                Ok(file) => {
-                    *guard = Some(file);
-                    info!("ASAR heartbeat started at {}", path.display());
+        let mut guard = HEARTBEAT_FILES.lock();
+        if guard.is_empty() {
+            for path in heartbeat_file_paths() {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
                 }
-                Err(e) => {
-                    warn!(
-                        "Failed to create ASAR heartbeat file {}: {}",
-                        path.display(),
-                        e
-                    );
+                let mut opts = OpenOptions::new();
+                opts.read(true).write(true).create(true).truncate(true);
+
+                #[cfg(target_os = "windows")]
+                {
+                    const FILE_SHARE_READ: u32 = 0x00000001;
+                    const FILE_SHARE_WRITE: u32 = 0x00000002;
+                    const FILE_SHARE_DELETE: u32 = 0x00000004;
+                    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
+                    opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+                    opts.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+                }
+
+                match opts.open(&path) {
+                    Ok(file) => {
+                        info!("ASAR heartbeat started at {}", path.display());
+                        guard.push(file);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Failed to create ASAR heartbeat file {}: {}",
+                            path.display(),
+                            e
+                        );
+                    }
                 }
             }
         }
@@ -541,15 +603,16 @@ pub fn start_heartbeat(hot_switch: bool) {
     }
 }
 
-/// Stops and removes the `ag_rot.act` heartbeat file.
+/// Stops and removes the `ag_rot.act` heartbeat lock files.
 pub fn stop_heartbeat(hot_switch: bool) {
     {
-        let mut guard = HEARTBEAT_FILE.lock();
-        *guard = None;
+        let mut guard = HEARTBEAT_FILES.lock();
+        guard.clear();
     }
-    let path = heartbeat_file_path();
-    if path.exists() {
-        let _ = fs::remove_file(&path);
+    for path in heartbeat_file_paths() {
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
     }
     info!("ASAR heartbeat stopped");
 
@@ -559,7 +622,7 @@ pub fn stop_heartbeat(hot_switch: bool) {
 }
 
 pub fn is_heartbeat_active() -> bool {
-    HEARTBEAT_FILE.lock().is_some() || heartbeat_file_path().exists()
+    !HEARTBEAT_FILES.lock().is_empty() || heartbeat_file_paths().into_iter().any(|p| p.exists())
 }
 
 /// Kills running `language_server` processes so Antigravity respawns them immediately
@@ -1237,6 +1300,7 @@ mod tests {
         assert!(data.starts_with(prefix));
         assert!(data.ends_with(suffix));
         assert!(find_subslice(&data, b"ag_rot.act").is_some());
+        assert!(find_subslice(&data, b".antigravity_tools").is_some());
         assert!(find_subslice(&data, b"http://127.0.0.1:8989").is_some());
         assert!(find_subslice(&data, b"*/").is_some());
     }
@@ -1367,6 +1431,7 @@ mod tests {
         assert!(data.starts_with(prefix));
         assert!(data.ends_with(suffix));
         assert!(find_subslice(&data, b"ag_rot.act").is_some());
+        assert!(find_subslice(&data, b".antigravity_tools").is_some());
         assert!(find_subslice(&data, b"http://127.0.0.1:8989").is_some());
         assert!(find_subslice(&data, b"exports.LS_API_SERVER_URL=").is_some());
         assert!(find_subslice(&data, b"exports.LS_CLOUD_CODE_ENDPOINT=").is_some());

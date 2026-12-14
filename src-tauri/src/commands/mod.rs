@@ -1568,6 +1568,43 @@ pub async fn toggle_proxy_status(
     Ok(())
 }
 
+/// Toggle an account's participation independently for `asar` (:8989) or `api_proxy` (:8045).
+#[tauri::command]
+pub async fn toggle_account_channel_status(
+    app: tauri::AppHandle,
+    proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
+    account_id: String,
+    channel: String,
+    enable: bool,
+) -> Result<(), String> {
+    modules::account::toggle_account_channel_status(&account_id, &channel, enable)?;
+
+    for tm in proxy_state.active_token_managers().await {
+        if channel == "api_proxy" && !enable {
+            let pref_id = tm.get_preferred_account().await;
+            if pref_id.as_deref() == Some(&account_id) {
+                tm.set_preferred_account(None).await;
+                if let Ok(mut cfg) = crate::modules::config::load_app_config() {
+                    if cfg.proxy.preferred_account_id.as_deref() == Some(&account_id) {
+                        cfg.proxy.preferred_account_id = None;
+                        let _ = crate::modules::config::save_app_config(&cfg);
+                    }
+                }
+            }
+        } else if enable {
+            tm.prepare_manual_enable(&account_id);
+        }
+
+        tm.reload_account(&account_id)
+            .await
+            .map_err(|e| format!("同步账号失败: {}", e))?;
+    }
+
+    crate::modules::tray::update_tray_menus(&app);
+
+    Ok(())
+}
+
 /// 清除账号的 403 系统锁及模型级冻结状态并同步内存池
 #[tauri::command]
 pub async fn clear_account_forbidden(

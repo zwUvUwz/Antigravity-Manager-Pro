@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { RefreshCw, Lock, Ban, Diamond, Gem, Zap, Circle, Clock, Tag, Power, MoreHorizontal, BookCopy, Check, Trash2, X } from 'lucide-react';
+import { RefreshCw, Lock, Ban, Diamond, Gem, Zap, Circle, Clock, Tag, Globe, MoreHorizontal, BookCopy, Check, Trash2, X } from 'lucide-react';
 import { Account, ActiveClientsStatus, getAccountTier, getEffectiveModelPriority, hasAccountFlagshipCapability, hasCustomModelPriorities } from '../../types/account';
 import { cn } from '../../utils/cn';
 import { useTranslation } from 'react-i18next';
@@ -18,6 +18,7 @@ import { QoSStatusBadge } from './QoSStatusBadge';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { getGroupQuotaSummaries } from '../../utils/quotaDisplay';
 import { extractAccountVerificationUrl, getAccountDisplayModels, getMissingPoolModels, isAccountNeedsVerification, isFullCapabilityAccount, isValidationBlockActive, openVerificationUrl } from '../../utils/accountStatus';
+import { isMissingAicodeScope } from '../../types/account';
 import { parseTags } from '../../utils/tagUtils';
 import { extractGemini4Codename, isFlagshipModel } from '../../utils/modelCategory';
 import AccountActionsModal from './AccountActionsModal';
@@ -37,19 +38,22 @@ interface AccountCardProps {
     onViewDetails: () => void;
     onExport: () => void;
     onDelete: () => void;
-    onToggleProxy: () => void;
+    onToggleProxy?: () => void;
+    onToggleChannel: (channel: 'asar' | 'api_proxy', enable: boolean) => void;
     onWarmup?: () => void;
     onUpdateLabel?: (label: string) => void;
     onViewError: () => void;
 }
 
-function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, activeClients, asarTelemetry, isRefreshing, isSwitching = false, onSwitch, onRefresh, onViewDetails, onExport, onDelete, onToggleProxy, onViewDevice, onWarmup, onUpdateLabel, onViewError }: AccountCardProps) {
+function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, activeClients, asarTelemetry, isRefreshing, isSwitching = false, onSwitch, onRefresh, onViewDetails, onExport, onDelete, onToggleChannel, onViewDevice, onWarmup, onUpdateLabel, onViewError }: AccountCardProps) {
     const { t } = useTranslation();
     const { config } = useConfigStore();
     const { active: isPedalActive, targetAccountIds } = usePedalModeStore();
     const isPedaling = isPedalActive && targetAccountIds.includes(account.id);
     const isDisabled = Boolean(account.disabled);
     const isBanned = Boolean(account.banned);
+    const isAsarOff = Boolean(account.proxy_disabled || account.asar_disabled);
+    const isApiProxyOff = Boolean(account.proxy_disabled || account.api_proxy_disabled);
     const isValidationBlocked = isValidationBlockActive(account);
     const needsVerify = isAccountNeedsVerification(account);
     const poolAccounts = useAccountStore((s) => s.accounts);
@@ -141,7 +145,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
             whileHover={{ y: -2 }}
             transition={{ duration: 0.15 }}
             className={cn(
-                "flex flex-col p-3 rounded-xl border transition-all hover:shadow-md",
+                "h-full flex flex-col p-3 rounded-xl border transition-all hover:shadow-md",
                 isPedaling
                     ? "bg-amber-50/40 dark:bg-amber-950/20 border-amber-300 dark:border-amber-500/50 ring-2 ring-amber-400/60 shadow-xs"
                     : (isCurrent
@@ -152,7 +156,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
         >
 
             {/* Header: Checkbox + Email + Badges */}
-            <div className="flex-none flex items-start gap-3 mb-2">
+            <div className="flex-1 min-h-0 flex items-start gap-2.5 mb-2">
                 <input
                     type="checkbox"
                     className="mt-1 checkbox checkbox-xs rounded border-2 border-gray-400 dark:border-gray-500 checked:border-blue-600 checked:bg-blue-600 [--chkbg:theme(colors.blue.600)] [--chkfg:white]"
@@ -160,7 +164,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                     onChange={() => onSelect()}
                     onClick={(e) => e.stopPropagation()}
                 />
-                <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+                <div className="flex-1 min-w-0 h-full flex flex-col gap-1.5">
                     <div className="flex items-center gap-1.5 min-w-0">
                         <h3 className={cn(
                             "font-semibold text-sm truncate flex-1",
@@ -192,7 +196,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                             <Trash2 className="w-3.5 h-3.5" />
                         </button>
                     </div>
-                    <div className="flex flex-col gap-1.5 w-full">
+                    <div className="flex-1 flex flex-col gap-1.5 w-full">
                         <div className="flex items-center gap-1.5 flex-wrap w-full">
                             {isClassic && (
                                 <span
@@ -344,7 +348,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                     {t('accounts.banned', '已封禁').toUpperCase()}
                                 </span>
                             )}
-                            {account.proxy_disabled && !isDisabled && !isBanned && (
+                            {(account.proxy_disabled || (isAsarOff && isApiProxyOff)) && !isDisabled && !isBanned && (
                                 <span
                                     className="px-1.5 py-0.5 rounded-md bg-orange-100 dark:bg-orange-900/40 text-orange-700 dark:text-orange-300 text-[9px] font-bold flex items-center gap-1 shadow-sm border border-orange-200/50"
                                 >
@@ -352,10 +356,36 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                     {t('accounts.proxy_disabled').toUpperCase()}
                                 </span>
                             )}
+                            {!account.proxy_disabled && isAsarOff && !isApiProxyOff && !isDisabled && !isBanned && (
+                                <span
+                                    className="px-1.5 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 text-[9px] font-bold inline-flex items-center gap-0.5 shadow-sm border border-amber-200/60"
+                                    title={t('accounts.toggle_asar_on', 'Bật ASAR Bridge (:8989) cho tài khoản này')}
+                                >
+                                    <Zap className="w-2.5 h-2.5" />
+                                    <span>{t('accounts.asar_disabled_badge', 'ASAR tắt')}</span>
+                                </span>
+                            )}
+                            {!account.proxy_disabled && isApiProxyOff && !isAsarOff && !isDisabled && !isBanned && (
+                                <span
+                                    className="px-1.5 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 text-[9px] font-bold inline-flex items-center gap-0.5 shadow-sm border border-amber-200/60"
+                                    title={t('accounts.toggle_api_proxy_on', 'Bật API Proxy (:8045) cho tài khoản này')}
+                                >
+                                    <Globe className="w-2.5 h-2.5" />
+                                    <span>{t('accounts.api_proxy_disabled_badge', 'API Proxy tắt')}</span>
+                                </span>
+                            )}
                             {account.quota?.is_forbidden && !isBanned && !needsVerify && (
                                 <span className="px-1.5 py-0.5 rounded-md bg-red-100 dark:bg-red-900/40 text-red-600 dark:text-red-400 text-[9px] font-bold flex items-center gap-1 shadow-sm border border-red-200/50">
                                     <Lock className="w-2.5 h-2.5" />
                                     {t('accounts.forbidden').toUpperCase()}
+                                </span>
+                            )}
+                            {!isBanned && !isDisabled && isMissingAicodeScope(account) && (
+                                <span
+                                    className="px-1.5 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 text-[9px] font-bold inline-flex items-center gap-0.5 shadow-sm border border-amber-300/70 dark:border-amber-700/60"
+                                    title={t('accounts.missing_aicode_tooltip', 'Token OAuth cũ chưa có scope aicode — IDE mới có thể yêu cầu đăng nhập lại. Nên đăng nhập lại tài khoản này 1 lần.')}
+                                >
+                                    🔑 {t('accounts.missing_aicode_badge', 'Thiếu aicode')}
                                 </span>
                             )}
                             {needsVerify && (
@@ -546,7 +576,9 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                     </button>
                                 ))
                             )}
-                            <span className="ml-auto shrink-0 text-[10px] text-gray-400 dark:text-gray-500 font-mono whitespace-nowrap">
+                        </div>
+                        <div className="mt-auto flex items-center justify-end w-full pt-0.5">
+                            <span className="text-[10px] text-gray-400 dark:text-gray-500 font-mono whitespace-nowrap">
                                 {new Date(account.last_used * 1000).toLocaleString([], { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
                             </span>
                         </div>
@@ -556,7 +588,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
 
 
             {/* 配额展示 (统一分组展示) */}
-            <div className="flex-1 px-1 mb-2 overflow-y-auto scrollbar-none">
+            <div className="flex-none px-1 mb-2 min-h-[104px] flex flex-col justify-center">
                 {isDisabled || account.banned || account.quota?.is_forbidden || isValidationBlocked || needsVerify ? (
                     <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 h-full py-4 text-center">
                         <div className={cn(
@@ -654,24 +686,57 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                     <span>{t('accounts.action_refresh', '刷新')}</span>
                 </button>
 
-                {/* 3. 启停 */}
-                <button
-                    type="button"
-                    disabled={isBanned}
-                    onClick={(e) => { e.stopPropagation(); onToggleProxy(); }}
-                    className={cn(
-                        "flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition-all",
-                        isBanned
-                            ? "bg-gray-100 dark:bg-base-200 text-gray-400 dark:text-gray-600 cursor-not-allowed"
-                            : account.proxy_disabled
-                                ? "bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/30 dark:hover:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/50"
-                                : "bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/30 dark:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/50"
-                    )}
-                    title={isBanned ? t('accounts.banned_tooltip', '账号已被上游封禁') : (account.proxy_disabled ? t('accounts.enable_proxy', '启用反代') : t('accounts.disable_proxy', '禁用反代'))}
-                >
-                    <Power className="w-3.5 h-3.5" />
-                    <span>{account.proxy_disabled ? t('accounts.action_enable', '启用') : t('accounts.action_disable', '停用')}</span>
-                </button>
+                {/* 3. Bật/tắt riêng ASAR (:8989) & API Proxy (:8045) */}
+                <div className="grid grid-cols-2 gap-1">
+                    <button
+                        type="button"
+                        disabled={isBanned}
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            if (account.proxy_disabled) {
+                                onToggleChannel('asar', true);
+                            } else {
+                                onToggleChannel('asar', isAsarOff);
+                            }
+                        }}
+                        className={cn(
+                            "flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all",
+                            isBanned
+                                ? "bg-gray-100 dark:bg-base-200 text-gray-400 dark:text-gray-600 cursor-not-allowed"
+                                : isAsarOff
+                                    ? "bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/30 dark:hover:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/50"
+                                    : "bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/30 dark:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/50"
+                        )}
+                        title={isBanned ? t('accounts.banned_tooltip', '账号已被上游封禁') : (isAsarOff ? t('accounts.toggle_asar_on', 'Bật ASAR Bridge (:8989) cho tài khoản này') : t('accounts.toggle_asar_off', 'Tắt ASAR Bridge (:8989) cho tài khoản này'))}
+                    >
+                        <Zap className="w-3 h-3 shrink-0" />
+                        <span>ASAR</span>
+                    </button>
+                    <button
+                        type="button"
+                        disabled={isBanned}
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            if (account.proxy_disabled) {
+                                onToggleChannel('api_proxy', true);
+                            } else {
+                                onToggleChannel('api_proxy', isApiProxyOff);
+                            }
+                        }}
+                        className={cn(
+                            "flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all",
+                            isBanned
+                                ? "bg-gray-100 dark:bg-base-200 text-gray-400 dark:text-gray-600 cursor-not-allowed"
+                                : isApiProxyOff
+                                    ? "bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/30 dark:hover:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/50"
+                                    : "bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/30 dark:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/50"
+                        )}
+                        title={isBanned ? t('accounts.banned_tooltip', '账号已被上游封禁') : (isApiProxyOff ? t('accounts.toggle_api_proxy_on', 'Bật API Proxy (:8045) cho tài khoản này') : t('accounts.toggle_api_proxy_off', 'Tắt API Proxy (:8045) cho tài khoản này'))}
+                    >
+                        <Globe className="w-3 h-3 shrink-0" />
+                        <span>API</span>
+                    </button>
+                </div>
 
                 {/* 4. 更多 */}
                 <button

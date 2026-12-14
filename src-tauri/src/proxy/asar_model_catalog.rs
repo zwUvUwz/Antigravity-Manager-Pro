@@ -893,12 +893,13 @@ pub fn ingest_live_fetch_available_models(raw_json: &str) -> usize {
 // ============================================================================
 
 /// `true` for flagship canary models only exposed on "Full" accounts
-/// (`carbon`, `neon`, `argon`, `claude-*-5-5`, `claude-*-5-*`).
+/// (`carbon`, `neon`, `argon`, `gemini-pro-orchestrator*`, `claude-*-5-5`, `claude-*-5-*`).
 pub(crate) fn is_flagship_canary_model(model: &str) -> bool {
     let lower = strip_models_prefix(model.trim()).to_ascii_lowercase();
     lower.contains("carbon")
         || lower.contains("neon")
         || lower.contains("argon")
+        || lower.starts_with("gemini-pro-orchestrator")
         || lower.contains("-5-5")
         || (lower.contains("claude") && lower.contains("-5-"))
 }
@@ -1555,18 +1556,41 @@ fn inject_with_catalog(
     // 5. Preserve tieredModelIds.flashLite (critical for search_web and /teamwork)
     sync_tiered_model_ids(&mut root_obj, &normalized_models);
 
-    // 6. Ensure `groupedModels` contains every active tiered family (Carbon, Neon, Argon, Claude 5.5, Hydrogen, 3.8 Flash)
+    // 6. Ensure `groupedModels` contains ONLY active models/levels present in `normalized_models`
     ensure_grouped_models_complete(&mut root_obj, &normalized_models);
 
     root_obj.remove("deprecatedModelIds");
-    if !root_obj.get("commandModelIds").is_some_and(Value::is_array) {
+    let mut filtered_cmds: Vec<Value> = match root_obj.remove("commandModelIds") {
+        Some(Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| {
+                let s = v.as_str()?.trim();
+                let clean = strip_models_prefix(s);
+                let lower = clean.to_ascii_lowercase();
+                if clean.is_empty()
+                    || disabled_ids.contains(&lower)
+                    || !normalized_models
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case(clean))
+                {
+                    None
+                } else {
+                    Some(Value::String(clean.to_string()))
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if filtered_cmds.is_empty() {
         let cmd_default = root_obj
             .get("defaultAgentModelId")
             .and_then(Value::as_str)
             .unwrap_or("gemini-3.8-flash-medium")
             .to_string();
-        root_obj.insert("commandModelIds".to_string(), json!([cmd_default]));
+        filtered_cmds.push(Value::String(cmd_default));
     }
+    root_obj.insert("commandModelIds".to_string(), Value::Array(filtered_cmds));
+
     if !root_obj.get("tabModelIds").is_some_and(Value::is_array) {
         root_obj.insert(
             "tabModelIds".to_string(),
@@ -1633,9 +1657,8 @@ fn family_display_name_from_id(
 }
 
 /// Ensures `root_obj["groupedModels"]` has an entry for every active tiered model family
-/// (`<family>-low`, `-medium`, `-high`, `-xhigh`) present in `normalized_models`,
-/// using the exact Google `FetchAvailableModelsResponse` protojson schema:
-/// `supportedThinkingLevels: [{ "thinkingSuffix": "low", "thinkingDisplayName": "Low" }, ...]`.
+/// (`<family>-low`, `-medium`, `-high`, `-xhigh`) present in `normalized_models`, prunes any
+/// disabled/removed levels or families, and removes `groupedModels` if none remain.
 fn ensure_grouped_models_complete(
     root_obj: &mut Map<String, Value>,
     normalized_models: &Map<String, Value>,
@@ -1646,6 +1669,11 @@ fn ensure_grouped_models_complete(
         ("-high", "high", "High", 2),
         ("-xhigh", "xhigh", "Extra High", 3),
     ];
+
+    let active_lower: HashSet<String> = normalized_models
+        .keys()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
 
     let mut families: HashMap<
         String,
@@ -1685,6 +1713,28 @@ fn ensure_grouped_models_complete(
         _ => Map::new(),
     };
 
+    // Prune disabled/missing levels & families from existing `groupedModels`
+    grouped.retain(|family_id, group_val| {
+        let fam_lower = family_id.to_ascii_lowercase();
+        let Some(group_obj) = group_val.as_object_mut() else {
+            return false;
+        };
+        if let Some(Value::Array(levels)) = group_obj.get_mut("supportedThinkingLevels") {
+            levels.retain(|lvl| {
+                lvl.get("thinkingSuffix")
+                    .and_then(Value::as_str)
+                    .is_some_and(|suf| {
+                        let candidate =
+                            format!("{}-{}", fam_lower, suf.trim().to_ascii_lowercase());
+                        active_lower.contains(&candidate)
+                    })
+            });
+            !levels.is_empty()
+        } else {
+            active_lower.contains(&fam_lower)
+        }
+    });
+
     for (family_id, (mut levels, sample_node)) in families {
         if levels.len() < 2 || grouped.contains_key(&family_id) {
             continue;
@@ -1711,6 +1761,8 @@ fn ensure_grouped_models_complete(
 
     if !grouped.is_empty() {
         root_obj.insert("groupedModels".to_string(), Value::Object(grouped));
+    } else {
+        root_obj.remove("groupedModels");
     }
 }
 
@@ -2178,6 +2230,9 @@ mod tests {
     fn test_flagship_canary_model_detection() {
         assert!(is_flagship_canary_model("gemini-4-carbon-medium"));
         assert!(is_flagship_canary_model("models/gemini-4-neon-high"));
+        assert!(is_flagship_canary_model("gemini-pro-orchestrator"));
+        assert!(is_flagship_canary_model("gemini-pro-orchestrator-neon"));
+        assert!(is_flagship_canary_model("gemini-pro-orchestrator-argon"));
         assert!(is_flagship_canary_model("claude-sonnet-5-5-low"));
         assert!(!is_flagship_canary_model("gemini-4-hydrogen-medium"));
         assert!(!is_flagship_canary_model("gemini-3.5-flash-lite"));
@@ -2609,5 +2664,112 @@ mod tests {
         assert!(cat.get_model("gemini-4-hydrogen-tiered").is_none());
         // Unowned model from official_models.json must NOT be imported
         assert!(cat.get_model("claude-opus-5-5-high").is_none());
+    }
+
+    #[test]
+    fn test_disabled_model_hidden_from_models_sorts_grouped_and_commands() {
+        let (_dir, cat) = temp_catalog();
+
+        for (id, enabled) in [
+            ("gpt-oss-120b-medium", false),
+            ("gemini-4-carbon-high", false),
+            ("gemini-4-carbon-medium", true),
+            ("gemini-4-hydrogen-low", false),
+            ("gemini-4-hydrogen-medium", false),
+        ] {
+            cat.upsert_model(CatalogModelEntry {
+                id: id.to_string(),
+                display_name: id.to_string(),
+                enabled,
+                owned_by: if id.starts_with("gpt") {
+                    "openai".to_string()
+                } else {
+                    "google".to_string()
+                },
+                provider_id: "default_google_pool".to_string(),
+                provider_name: "Google Account Pool".to_string(),
+                target_model: id.to_string(),
+                context_window: 1_048_576,
+                max_input_tokens: 1_048_576,
+                max_output_tokens: 65_536,
+                supports_thinking: true,
+                supports_vision: true,
+                supports_audio: false,
+                supports_video: false,
+                supports_function_calling: true,
+                input_pricing: 0.15,
+                output_pricing: 0.60,
+                description: "Test model".to_string(),
+                order: 10,
+            })
+            .unwrap();
+        }
+
+        let upstream = json!({
+            "models": {
+                "gpt-oss-120b-medium": { "displayName": "GPT-OSS 120B (Medium)" },
+                "gemini-4-carbon-high": { "displayName": "Gemini 4 Carbon (High)" },
+                "gemini-4-carbon-medium": { "displayName": "Gemini 4 Carbon (Medium)" },
+                "gemini-4-hydrogen-low": { "displayName": "Gemini 4 Hydrogen (Low)" },
+                "gemini-4-hydrogen-medium": { "displayName": "Gemini 4 Hydrogen (Medium)" }
+            },
+            "agentModelSorts": [{
+                "displayName": "Recommended",
+                "groups": [
+                    { "modelIds": ["gpt-oss-120b-medium", "gemini-4-carbon-high", "gemini-4-carbon-medium"] },
+                    { "modelIds": ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"] }
+                ]
+            }],
+            "groupedModels": {
+                "gemini-4-carbon": {
+                    "displayName": "Gemini 4 Carbon",
+                    "supportedThinkingLevels": [
+                        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+                        { "thinkingSuffix": "high", "thinkingDisplayName": "High" }
+                    ]
+                },
+                "gemini-4-hydrogen": {
+                    "displayName": "Gemini 4 Hydrogen",
+                    "supportedThinkingLevels": [
+                        { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+                        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" }
+                    ]
+                }
+            },
+            "commandModelIds": ["gpt-oss-120b-medium", "gemini-4-carbon-high", "gemini-4-carbon-medium"],
+            "defaultAgentModelId": "gpt-oss-120b-medium"
+        })
+        .to_string();
+
+        let out: Value = serde_json::from_str(&cat.inject_models_into_fetch_response(&upstream))
+            .expect("valid json");
+
+        let models = out["models"].as_object().unwrap();
+        assert!(!models.contains_key("gpt-oss-120b-medium"));
+        assert!(!models.contains_key("gemini-4-carbon-high"));
+        assert!(!models.contains_key("gemini-4-hydrogen-low"));
+        assert!(!models.contains_key("gemini-4-hydrogen-medium"));
+        assert!(models.contains_key("gemini-4-carbon-medium"));
+
+        let sort_ids: Vec<&str> = out["agentModelSorts"][0]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["modelIds"].as_array().unwrap())
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(sort_ids, vec!["gemini-4-carbon-medium"]);
+
+        let grouped = out["groupedModels"].as_object().unwrap();
+        // Fully disabled family must be removed from groupedModels
+        assert!(!grouped.contains_key("gemini-4-hydrogen"));
+        // Partially disabled family retains ONLY active levels
+        assert_eq!(
+            grouped["gemini-4-carbon"]["supportedThinkingLevels"],
+            json!([{ "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" }])
+        );
+
+        assert_eq!(out["commandModelIds"], json!(["gemini-4-carbon-medium"]));
+        assert_eq!(out["defaultAgentModelId"], json!("gemini-4-carbon-medium"));
     }
 }

@@ -31,6 +31,7 @@ interface AccountState {
     importFromCustomDb: (path: string) => Promise<void>;
     syncAccountFromDb: () => Promise<void>;
     toggleProxyStatus: (accountId: string, enable: boolean, reason?: string) => Promise<void>;
+    toggleAccountChannelStatus: (accountId: string, channel: 'asar' | 'api_proxy', enable: boolean) => Promise<void>;
     clearAccountForbidden: (accountId: string) => Promise<void>;
     warmUpAccounts: () => Promise<string>;
     warmUpAccount: (accountId: string) => Promise<string>;
@@ -365,6 +366,16 @@ export const useAccountStore = create<AccountState>((set, get) => ({
             await get().fetchAccounts();
         } catch (error) {
             console.error('[AccountStore] Toggle proxy status failed:', error);
+            throw error;
+        }
+    },
+
+    toggleAccountChannelStatus: async (accountId: string, channel: 'asar' | 'api_proxy', enable: boolean) => {
+        try {
+            await accountService.toggleAccountChannelStatus(accountId, channel, enable);
+            await get().fetchAccounts();
+        } catch (error) {
+            console.error('[AccountStore] Toggle account channel status failed:', error);
             throw error;
         }
     },

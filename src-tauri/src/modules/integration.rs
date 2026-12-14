@@ -1100,7 +1100,7 @@ fn write_to_file_credentials_to_dir(
         token_type: "Bearer".to_string(),
         expiry_date: expiry_ms,
         id_token: account.token.id_token.clone(),
-        scope: "https://www.googleapis.com/auth/userinfo.email openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.profile".to_string(),
+        scope: "https://www.googleapis.com/auth/userinfo.email openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/aicode".to_string(),
     };
 
     let creds_path = gemini_dir.join("oauth_creds.json");

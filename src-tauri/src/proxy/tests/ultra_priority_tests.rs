@@ -65,6 +65,8 @@ fn create_test_token(
         model_quota_windows: HashMap::new(),
         is_gcp_tos: false,
         raw_tier: None,
+        asar_disabled: false,
+        api_proxy_disabled: false,
     }
 }
 

@@ -5994,6 +5994,8 @@ mod tests {
             model_quota_windows: std::collections::HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            asar_disabled: false,
+            api_proxy_disabled: false,
         };
 
         let mut gen_cfg = json!({"maxOutputTokens": 200000});

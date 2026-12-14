@@ -1,5 +1,5 @@
 import { ArrowRightLeft, RefreshCw, Trash2, Download, Info, Lock, Ban, Diamond, Gem, Circle, Clock, ToggleLeft, ToggleRight, Fingerprint } from 'lucide-react';
-import { Account, getAccountTier } from '../../types/account';
+import { Account, getAccountTier, isMissingAicodeScope } from '../../types/account';
 import { getQuotaColor, formatTimeRemaining, getTimeRemainingColor } from '../../utils/format';
 import { cn } from '../../utils/cn';
 import { useTranslation } from 'react-i18next';
@@ -139,6 +139,15 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
                             <span className="px-2 py-0.5 rounded-md bg-red-100 dark:bg-red-900/50 text-red-600 dark:text-red-400 text-[10px] font-bold flex items-center gap-1 shadow-sm border border-red-200/50" title={t('accounts.forbidden_tooltip')}>
                                 <Lock className="w-2.5 h-2.5" />
                                 <span>{t('accounts.forbidden')}</span>
+                            </span>
+                        )}
+
+                        {!isBanned && !isDisabled && isMissingAicodeScope(account) && (
+                            <span
+                                className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 text-[10px] font-bold inline-flex items-center gap-1 shadow-sm border border-amber-300/70 dark:border-amber-700/60"
+                                title={t('accounts.missing_aicode_tooltip', 'Token OAuth cũ chưa có scope aicode — IDE mới có thể yêu cầu đăng nhập lại. Nên đăng nhập lại tài khoản này 1 lần.')}
+                            >
+                                🔑 {t('accounts.missing_aicode_badge', 'Thiếu aicode')}
                             </span>
                         )}
 

@@ -760,6 +760,58 @@ mod tests {
     }
 
     #[test]
+    fn test_toggle_account_channel_status_independent_and_legacy_migration() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        create_account_file(dir.path(), "acc-ch", "channel@example.com");
+
+        let mut index = AccountIndex::new();
+        index.accounts.push(AccountSummary {
+            id: "acc-ch".to_string(),
+            email: "channel@example.com".to_string(),
+            name: None,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: HashSet::new(),
+            created_at: 0,
+            last_used: 0,
+        });
+        save_account_index_in_dir(dir.path(), &index).unwrap();
+
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        // Disable API Proxy only -> ASAR stays enabled
+        toggle_account_channel_status("acc-ch", "api_proxy", false).unwrap();
+        let acc = load_account("acc-ch").unwrap();
+        assert!(!acc.proxy_disabled);
+        assert!(!acc.asar_disabled);
+        assert!(acc.api_proxy_disabled);
+
+        // Disable ASAR too, then re-enable API Proxy -> ASAR stays disabled
+        toggle_account_channel_status("acc-ch", "asar", false).unwrap();
+        toggle_account_channel_status("acc-ch", "api_proxy", true).unwrap();
+        let acc = load_account("acc-ch").unwrap();
+        assert!(acc.asar_disabled);
+        assert!(!acc.api_proxy_disabled);
+
+        // Legacy manual proxy_disabled -> enabling ASAR migrates api_proxy_disabled=true
+        toggle_proxy_status("acc-ch", false, Some("manual")).unwrap();
+        toggle_account_channel_status("acc-ch", "asar", true).unwrap();
+        let acc = load_account("acc-ch").unwrap();
+        assert!(!acc.proxy_disabled);
+        assert!(!acc.manual_proxy_disabled);
+        assert!(!acc.asar_disabled);
+        assert!(acc.api_proxy_disabled);
+
+        // Unsupported channel must error
+        assert!(toggle_account_channel_status("acc-ch", "unknown", true).is_err());
+
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[test]
     fn test_backup_created_on_parse_failure() {
         let _guard = SHARED_TEST_ENV_LOCK
             .lock()
@@ -4822,6 +4874,74 @@ pub fn toggle_proxy_status_with_intent(
     Ok(())
 }
 
+/// Toggle an account's participation independently for `"asar"` (:8989) or `"api_proxy"` (:8045).
+pub fn toggle_account_channel_status(
+    account_id: &str,
+    channel: &str,
+    enable: bool,
+) -> Result<(), String> {
+    if channel != "asar" && channel != "api_proxy" {
+        return Err(format!("Unsupported account channel: {}", channel));
+    }
+
+    let _lock = ACCOUNT_INDEX_LOCK
+        .lock()
+        .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
+
+    let mut account = load_account(account_id)?;
+
+    if enable {
+        if account.banned {
+            return Err(format!(
+                "Account is banned by upstream ({}); submit an appeal before enabling",
+                account.banned_code.as_deref().unwrap_or("BANNED")
+            ));
+        }
+
+        let now = chrono::Utc::now().timestamp();
+        if account.has_active_system_lock(now) {
+            return Err(
+                "Account has an active 403/validation lock (validation-blocked system lock); use targeted warmup/probe to clear it"
+                    .to_string(),
+            );
+        }
+
+        // Seamless migration from legacy manual `proxy_disabled`:
+        // enabling one channel lifts global `proxy_disabled` and marks the OTHER channel disabled.
+        if account.proxy_disabled && account.manual_proxy_disabled {
+            account.proxy_disabled = false;
+            account.manual_proxy_disabled = false;
+            account.proxy_disabled_reason = None;
+            account.proxy_disabled_at = None;
+            if channel == "asar" {
+                account.asar_disabled = false;
+                account.api_proxy_disabled = true;
+            } else {
+                account.api_proxy_disabled = false;
+                account.asar_disabled = true;
+            }
+        } else if channel == "asar" {
+            account.asar_disabled = false;
+        } else {
+            account.api_proxy_disabled = false;
+        }
+    } else if channel == "asar" {
+        account.asar_disabled = true;
+    } else {
+        account.api_proxy_disabled = true;
+    }
+
+    save_account(&account)?;
+
+    let mut index = load_account_index()?;
+    if let Some(summary) = index.accounts.iter_mut().find(|a| a.id == account_id) {
+        summary.proxy_disabled = account.proxy_disabled;
+        save_account_index(&index)?;
+    }
+
+    Ok(())
+}
+
 /// 清除账号的系统 403 锁定及模型级冻结（用户手动强制解除或重新测活前调用）。
 /// 注意：
 /// 1. 若账号已被上游确认永久封禁（banned = true），则拒绝清除，必须走官方申诉流程；
@@ -6248,6 +6368,12 @@ pub async fn fetch_quota_with_retry_ext(
                         .oauth_client_key
                         .clone()
                         .or_else(|| account.token.oauth_client_key.clone()),
+                )
+                .with_scope(
+                    token_res
+                        .scope
+                        .clone()
+                        .or_else(|| account.token.scope.clone()),
                 );
 
                 // Re-fetch display name
@@ -6789,7 +6915,8 @@ pub async fn batch_import_accounts_logic(
                             is_gcp_tos,
                             token_res.id_token,
                         )
-                        .with_oauth_client_key(token_res.oauth_client_key);
+                        .with_oauth_client_key(token_res.oauth_client_key)
+                        .with_scope(token_res.scope);
                         existing_acc.name = user_info.get_display_name();
                         existing_acc.email = real_email.clone();
                         existing_acc.update_last_used();
@@ -6805,7 +6932,8 @@ pub async fn batch_import_accounts_logic(
                             is_gcp_tos,
                             token_res.id_token,
                         )
-                        .with_oauth_client_key(token_res.oauth_client_key);
+                        .with_oauth_client_key(token_res.oauth_client_key)
+                        .with_scope(token_res.scope);
                         let mut new_acc = crate::models::Account::new(
                             account_id.clone(),
                             real_email.clone(),

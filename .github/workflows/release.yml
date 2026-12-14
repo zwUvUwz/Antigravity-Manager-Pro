@@ -9,6 +9,11 @@ on:
         description: 'Release tag name (e.g. v4.7.14-beta.1 on beta branch, or v4.7.14 on main branch). Leave empty to auto-detect from package.json.'
         required: false
         default: ''
+      include_macos:
+        description: 'Include macOS builds (aarch64, x86_64, universal; slower ~1-2h). Defaults to Windows + Linux only.'
+        required: false
+        type: boolean
+        default: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -21,6 +26,8 @@ jobs:
       release_tag: ${{ steps.gate.outputs.release_tag }}
       is_prerelease: ${{ steps.gate.outputs.is_prerelease }}
       release_type: ${{ steps.gate.outputs.release_type }}
+      include_macos: ${{ steps.gate.outputs.include_macos }}
+      tauri_matrix: ${{ steps.gate.outputs.tauri_matrix }}
     steps:
       - name: Checkout repository with full history
         uses: actions/checkout@v4
@@ -86,9 +93,37 @@ jobs:
             fi
           fi
 
+          # 5. 构建目标矩阵：默认仅构建 Windows + Linux (快速 ~15 min)，macOS 仅在 workflow_dispatch 勾选 include_macos=true 时启用
+          if [ "${{ github.event.inputs.include_macos }}" = "true" ]; then
+            INCLUDE_MACOS="true"
+            TAURI_MATRIX=$(jq -c -n '{
+              include: [
+                { platform: "macos-15-intel", args: "--target aarch64-apple-darwin" },
+                { platform: "macos-15-intel", args: "--target x86_64-apple-darwin" },
+                { platform: "macos-15-intel", args: "--target universal-apple-darwin --bundles app" },
+                { platform: "ubuntu-22.04", args: "" },
+                { platform: "ubuntu-24.04-arm", args: "" },
+                { platform: "windows-2025", args: "" }
+              ]
+            }')
+            echo "🍎 macOS builds ENABLED (include_macos=true)"
+          else
+            INCLUDE_MACOS="false"
+            TAURI_MATRIX=$(jq -c -n '{
+              include: [
+                { platform: "ubuntu-22.04", args: "" },
+                { platform: "ubuntu-24.04-arm", args: "" },
+                { platform: "windows-2025", args: "" }
+              ]
+            }')
+            echo "⚡ macOS builds SKIPPED by default (Windows + Linux only; set include_macos=true on workflow_dispatch to include macOS)"
+          fi
+
           echo "release_tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
           echo "release_type=$RELEASE_TYPE" >> "$GITHUB_OUTPUT"
+          echo "include_macos=$INCLUDE_MACOS" >> "$GITHUB_OUTPUT"
+          echo "tauri_matrix=$TAURI_MATRIX" >> "$GITHUB_OUTPUT"
 
   build-tauri:
     needs: verify-release-target
@@ -96,20 +131,7 @@ jobs:
       contents: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: "macos-15-intel"
-            args: "--target aarch64-apple-darwin"
-          - platform: "macos-15-intel"
-            args: "--target x86_64-apple-darwin"
-          - platform: "macos-15-intel"
-            args: "--target universal-apple-darwin --bundles app"
-          - platform: "ubuntu-22.04"
-            args: ""
-          - platform: "ubuntu-24.04-arm"
-            args: ""
-          - platform: "windows-2025"
-            args: ""
+      matrix: ${{ fromJSON(needs.verify-release-target.outputs.tauri_matrix) }}
 
     runs-on: ${{ matrix.platform }}
     steps:

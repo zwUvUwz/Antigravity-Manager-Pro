@@ -190,7 +190,7 @@ export default function RefreshMenuControl({
                 <button
                     type="button"
                     className={cn(
-                        "px-2.5 py-2 bg-blue-500 text-white text-xs font-medium hover:bg-blue-600 active:bg-blue-700 transition-colors flex items-center gap-1.5",
+                        "px-2.5 py-1.5 bg-blue-500 text-white text-xs font-medium hover:bg-blue-600 active:bg-blue-700 transition-colors flex items-center gap-1",
                         isRefreshing && "opacity-75 cursor-not-allowed"
                     )}
                     onClick={() => {
@@ -212,7 +212,7 @@ export default function RefreshMenuControl({
                 <button
                     type="button"
                     className={cn(
-                        "px-1.5 py-2 bg-blue-500 text-white text-xs font-medium hover:bg-blue-600 active:bg-blue-700 transition-colors flex items-center justify-center",
+                        "px-1.5 py-1.5 bg-blue-500 text-white text-xs font-medium hover:bg-blue-600 active:bg-blue-700 transition-colors flex items-center justify-center",
                         isOpen && "bg-blue-600 dark:bg-blue-700"
                     )}
                     onClick={() => {

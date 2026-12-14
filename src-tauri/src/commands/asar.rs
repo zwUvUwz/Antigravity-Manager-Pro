@@ -278,6 +278,17 @@ pub async fn set_asar_cross_family_fallback(
 }
 
 #[tauri::command]
+pub async fn set_asar_fallback_models(
+    claude_fallback: Option<String>,
+    gemini_fallback: Option<String>,
+    proxy_state: State<'_, crate::commands::proxy::ProxyServiceState>,
+) -> Result<AsarTelemetrySnapshot, String> {
+    asar_bridge::set_custom_fallback_models(claude_fallback, gemini_fallback);
+    let app_state = current_app_state(&proxy_state).await;
+    Ok(asar_bridge::snapshot_asar_telemetry(app_state.as_ref()).await)
+}
+
+#[tauri::command]
 pub async fn set_asar_separate_lite_slot(
     enabled: bool,
     proxy_state: State<'_, crate::commands::proxy::ProxyServiceState>,
@@ -300,7 +311,7 @@ pub async fn set_asar_skip_ide_login(
     Ok(asar_bridge::snapshot_asar_telemetry(app_state.as_ref()).await)
 }
 
-fn read_active_jetski_credential_email() -> Option<(String, String)> {
+fn read_active_jetski_credential() -> Option<(String, String, Option<String>)> {
     let home = dirs::home_dir()?;
     let path = home.join(".gemini").join("jetski-standalone-oauth-token");
     let raw = std::fs::read_to_string(path).ok()?;
@@ -316,7 +327,43 @@ fn read_active_jetski_credential_email() -> Option<(String, String)> {
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())?;
-    Some((email, refresh_token))
+    let access_token = val
+        .get("token")
+        .and_then(|t| t.get("access_token"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((email, refresh_token, access_token))
+}
+
+async fn token_has_aicode_scope(access_token: &str) -> bool {
+    let token = access_token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client
+        .get("https://oauth2.googleapis.com/tokeninfo")
+        .query(&[("access_token", token)])
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    val.get("scope")
+        .and_then(|v| v.as_str())
+        .is_some_and(|scope| scope.contains("googleapis.com/auth/aicode"))
 }
 
 fn bootstrap_tier_rank(tier: Option<&str>) -> u8 {
@@ -337,6 +384,8 @@ fn is_account_healthy_for_bootstrap(acc: &crate::models::Account) -> bool {
 
 /// Automatically bootstraps healthy IDE credentials when ASAR bridge + skip-login mode are enabled,
 /// ONLY when no credential exists yet or the active credential belongs to a disabled/blocked/forbidden account.
+/// Prefers pool accounts whose OAuth token includes `https://www.googleapis.com/auth/aicode`,
+/// and never overwrites an existing healthy or `aicode`-scoped credential with a non-`aicode` account.
 pub async fn bootstrap_asar_ide_credentials_if_needed() {
     let should_run = tokio::task::spawn_blocking(|| {
         asar_patch::get_skip_ide_login_flag() && asar_patch::is_patched(None)
@@ -347,14 +396,15 @@ pub async fn bootstrap_asar_ide_credentials_if_needed() {
         return;
     }
 
-    let candidate_opt = tokio::task::spawn_blocking(|| {
+    let plan_opt = tokio::task::spawn_blocking(|| {
         let accounts = crate::modules::account::list_accounts().unwrap_or_default();
         let current_acc_id = crate::modules::account::get_current_account_id()
             .ok()
             .flatten();
-        let active_cred = read_active_jetski_credential_email();
+        let active_cred = read_active_jetski_credential();
+        let mut active_access_token: Option<String> = None;
 
-        if let Some((ref active_email, _)) = active_cred {
+        if let Some((ref active_email, _, ref active_tok)) = active_cred {
             if let Some(matched) = accounts
                 .iter()
                 .find(|a| a.email.eq_ignore_ascii_case(active_email))
@@ -367,9 +417,10 @@ pub async fn bootstrap_asar_ide_credentials_if_needed() {
                     return None;
                 }
                 tracing::info!(
-                    "[ASAR-SkipLogin] Active IDE credential ({}) is disabled/blocked/forbidden; bootstrapping healthy replacement.",
+                    "[ASAR-SkipLogin] Active IDE credential ({}) is disabled/blocked/forbidden; searching for healthy replacement.",
                     active_email
                 );
+                active_access_token = active_tok.clone();
             } else {
                 // External/manual IDE login not in pool — never clobber it
                 tracing::debug!(
@@ -377,13 +428,6 @@ pub async fn bootstrap_asar_ide_credentials_if_needed() {
                     active_email
                 );
                 return None;
-            }
-        } else if let Some(ref cur_id) = current_acc_id {
-            if let Some(matched) = accounts.iter().find(|a| &a.id == cur_id) {
-                if is_account_healthy_for_bootstrap(matched) {
-                    // File credential missing even though current account is healthy -> bootstrap it
-                    return Some(matched.clone());
-                }
             }
         }
 
@@ -398,30 +442,85 @@ pub async fn bootstrap_asar_ide_credentials_if_needed() {
                 .and_then(|q| q.subscription_tier.as_deref());
             (bootstrap_tier_rank(tier), a.priority)
         });
-        healthy.into_iter().next()
+
+        // If no file credential existed yet and current_acc_id is healthy, check it first
+        if active_cred.is_none() {
+            if let Some(ref cur_id) = current_acc_id {
+                if let Some(pos) = healthy.iter().position(|a| &a.id == cur_id) {
+                    if pos > 0 {
+                        let cur = healthy.remove(pos);
+                        healthy.insert(0, cur);
+                    }
+                }
+            }
+        }
+
+        if healthy.is_empty() {
+            return None;
+        }
+        Some((healthy, active_access_token))
     })
     .await
     .ok()
     .flatten();
 
-    let Some(mut best) = candidate_opt else {
+    let Some((candidates, active_access_token)) = plan_opt else {
         return;
     };
 
-    if let Ok(fresh_token) =
-        crate::modules::oauth::ensure_fresh_token(&best.token, Some(&best.id)).await
-    {
-        if fresh_token.access_token != best.token.access_token
-            || fresh_token.expiry_timestamp != best.token.expiry_timestamp
+    let active_has_aicode = match active_access_token.as_deref() {
+        Some(tok) => token_has_aicode_scope(tok).await,
+        None => false,
+    };
+
+    let mut chosen_aicode: Option<crate::models::Account> = None;
+    let mut fallback_healthy: Option<crate::models::Account> = None;
+
+    for mut cand in candidates.into_iter().take(6) {
+        if let Ok(fresh_token) =
+            crate::modules::oauth::ensure_fresh_token(&cand.token, Some(&cand.id)).await
         {
-            best.token = fresh_token;
-            let best_clone = best.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::modules::account::save_account(&best_clone)
-            })
-            .await;
+            if fresh_token.access_token != cand.token.access_token
+                || fresh_token.expiry_timestamp != cand.token.expiry_timestamp
+            {
+                cand.token = fresh_token;
+                let cand_clone = cand.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::modules::account::save_account(&cand_clone)
+                })
+                .await;
+            }
+        }
+
+        if token_has_aicode_scope(&cand.token.access_token).await {
+            tracing::info!(
+                "[ASAR-SkipLogin] Selected aicode-scoped healthy pool account for bootstrap: {}",
+                cand.email
+            );
+            chosen_aicode = Some(cand);
+            break;
+        }
+
+        if fallback_healthy.is_none() {
+            fallback_healthy = Some(cand);
         }
     }
+
+    let best = match chosen_aicode {
+        Some(acc) => acc,
+        None => {
+            if active_has_aicode {
+                tracing::info!(
+                    "[ASAR-SkipLogin] Existing IDE credential already has aicode scope and no aicode-scoped pool replacement was found; preserving existing credential."
+                );
+                return;
+            }
+            match fallback_healthy {
+                Some(acc) => acc,
+                None => return,
+            }
+        }
+    };
 
     let email = best.email.clone();
     match tokio::task::spawn_blocking(move || {

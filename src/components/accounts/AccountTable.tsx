@@ -37,7 +37,7 @@ import {
     ArrowUp,
     ArrowDown,
     Zap,
-    Power,
+    Globe,
     MoreHorizontal,
     BookCopy,
     Check,
@@ -86,7 +86,8 @@ interface AccountTableProps {
     onViewDetails: (accountId: string) => void;
     onExport: (accountId: string) => void;
     onDelete: (accountId: string) => void;
-    onToggleProxy: (accountId: string) => void;
+    onToggleProxy?: (accountId: string) => void;
+    onToggleChannel: (accountId: string, channel: 'asar' | 'api_proxy', enable: boolean) => void;
     onWarmup?: (accountId: string) => void;
     onUpdateLabel?: (accountId: string, label: string) => void;
     /** 拖拽排序回调，当用户完成拖拽时触发 */
@@ -110,7 +111,8 @@ interface SortableRowProps {
     onViewDetails: () => void;
     onExport: () => void;
     onDelete: () => void;
-    onToggleProxy: () => void;
+    onToggleProxy?: () => void;
+    onToggleChannel: (channel: 'asar' | 'api_proxy', enable: boolean) => void;
     onWarmup?: () => void;
     onUpdateLabel?: (label: string) => void;
     onViewError: () => void;
@@ -131,7 +133,8 @@ interface AccountRowContentProps {
     onViewDetails: () => void;
     onExport: () => void;
     onDelete: () => void;
-    onToggleProxy: () => void;
+    onToggleProxy?: () => void;
+    onToggleChannel: (channel: 'asar' | 'api_proxy', enable: boolean) => void;
     onWarmup?: () => void;
     onUpdateLabel?: (label: string) => void;
     onViewError: () => void;
@@ -210,7 +213,8 @@ function SortableAccountRow({
     onViewDetails,
     onExport,
     onDelete,
-    onToggleProxy,
+    onToggleProxy: _onToggleProxy,
+    onToggleChannel,
     onWarmup,
     onUpdateLabel,
     onViewError,
@@ -295,7 +299,8 @@ function SortableAccountRow({
                 onViewDetails={onViewDetails}
                 onExport={onExport}
                 onDelete={onDelete}
-                onToggleProxy={onToggleProxy}
+                onToggleProxy={_onToggleProxy}
+                onToggleChannel={onToggleChannel}
                 onWarmup={onWarmup}
                 onUpdateLabel={onUpdateLabel}
                 onViewError={onViewError}
@@ -322,7 +327,8 @@ function AccountRowContent({
     onViewDetails,
     onExport,
     onDelete,
-    onToggleProxy,
+    onToggleProxy: _onToggleProxy,
+    onToggleChannel,
     onWarmup,
     onUpdateLabel,
     onViewError,
@@ -340,6 +346,8 @@ function AccountRowContent({
     const verifyUrl = needsVerify ? extractAccountVerificationUrl(account) : null;
     const validationBlockedLabel = getValidationBlockedStatusLabel(account.validation_blocked_reason, t);
     const isBanned = Boolean(account.banned);
+    const isAsarOff = Boolean(account.proxy_disabled || account.asar_disabled);
+    const isApiProxyOff = Boolean(account.proxy_disabled || account.api_proxy_disabled);
 
     const [isActionsModalOpen, setIsActionsModalOpen] = useState(false);
     const [isCopied, setIsCopied] = useState(false);
@@ -592,12 +600,30 @@ function AccountRowContent({
                             </span>
                         )}
 
-                        {account.proxy_disabled && !isDisabled && !isBanned && (
+                        {(account.proxy_disabled || (isAsarOff && isApiProxyOff)) && !isDisabled && !isBanned && (
                             <span
                                 className="px-2 py-0.5 rounded-md bg-orange-100 dark:bg-orange-900/50 text-orange-700 dark:text-orange-300 text-[10px] font-bold flex items-center gap-1 shadow-sm border border-orange-200/50"
                             >
                                 <Ban className="w-2.5 h-2.5" />
                                 <span>{t('accounts.proxy_disabled')}</span>
+                            </span>
+                        )}
+                        {!account.proxy_disabled && isAsarOff && !isApiProxyOff && !isDisabled && !isBanned && (
+                            <span
+                                className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 text-[10px] font-bold inline-flex items-center gap-1 shadow-sm border border-amber-200/60"
+                                title={t('accounts.toggle_asar_on', 'Bật ASAR Bridge (:8989) cho tài khoản này')}
+                            >
+                                <Zap className="w-2.5 h-2.5" />
+                                <span>{t('accounts.asar_disabled_badge', 'ASAR tắt')}</span>
+                            </span>
+                        )}
+                        {!account.proxy_disabled && isApiProxyOff && !isAsarOff && !isDisabled && !isBanned && (
+                            <span
+                                className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 text-[10px] font-bold inline-flex items-center gap-1 shadow-sm border border-amber-200/60"
+                                title={t('accounts.toggle_api_proxy_on', 'Bật API Proxy (:8045) cho tài khoản này')}
+                            >
+                                <Globe className="w-2.5 h-2.5" />
+                                <span>{t('accounts.api_proxy_disabled_badge', 'API Proxy tắt')}</span>
                             </span>
                         )}
 
@@ -912,25 +938,47 @@ function AccountRowContent({
                         <span className="truncate">{t('accounts.action_refresh', '刷新')}</span>
                     </button>
 
-                    {/* 3. 启停 */}
-                    <button
-                        className={cn(
-                            "flex items-center justify-center gap-0.5 px-1 py-1 rounded-lg text-xs font-semibold transition-all shadow-xs",
-                            isBanned
-                                ? "bg-gray-100 dark:bg-base-200 text-gray-400 dark:text-gray-500 cursor-not-allowed border border-gray-200 dark:border-base-300"
-                                : account.proxy_disabled
-                                    ? "bg-amber-50 dark:bg-amber-900/20 text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-900/40 border border-amber-200/60 dark:border-amber-800/40 active:scale-95"
-                                    : "bg-teal-50 dark:bg-teal-900/20 text-teal-600 dark:text-teal-400 hover:bg-teal-100 dark:hover:bg-teal-900/40 border border-teal-200/60 dark:border-teal-800/40 active:scale-95"
-                        )}
-                        onClick={(e) => { e.stopPropagation(); onToggleProxy(); }}
-                        disabled={isBanned}
-                        title={isBanned ? t('accounts.banned_tooltip', '账号已被上游封禁（违反服务条款），请提交申诉') : (account.proxy_disabled ? t('accounts.enable_proxy') : t('accounts.disable_proxy'))}
-                    >
-                        <Power className="w-3 h-3 flex-shrink-0" />
-                        <span className="truncate">
-                            {account.proxy_disabled ? t('accounts.action_enable', '启用') : t('accounts.action_disable', '停用')}
-                        </span>
-                    </button>
+                    {/* 3. Bật/tắt riêng ASAR (:8989) & API Proxy (:8045) */}
+                    <div className="grid grid-cols-2 gap-0.5">
+                        <button
+                            type="button"
+                            className={cn(
+                                "flex items-center justify-center px-1 py-1 rounded-lg text-[10px] font-semibold transition-all shadow-xs",
+                                isBanned
+                                    ? "bg-gray-100 dark:bg-base-200 text-gray-400 dark:text-gray-500 cursor-not-allowed border border-gray-200 dark:border-base-300"
+                                    : isAsarOff
+                                        ? "bg-amber-50 dark:bg-amber-900/20 text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-900/40 border border-amber-200/60 dark:border-amber-800/40 active:scale-95"
+                                        : "bg-emerald-50 dark:bg-emerald-900/20 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 border border-emerald-200/60 dark:border-emerald-800/40 active:scale-95"
+                            )}
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleChannel('asar', account.proxy_disabled ? true : isAsarOff);
+                            }}
+                            disabled={isBanned}
+                            title={isBanned ? t('accounts.banned_tooltip', '账号已被上游封禁（违反服务条款），请提交申诉') : (isAsarOff ? t('accounts.toggle_asar_on', 'Bật ASAR Bridge (:8989) cho tài khoản này') : t('accounts.toggle_asar_off', 'Tắt ASAR Bridge (:8989) cho tài khoản này'))}
+                        >
+                            <Zap className="w-3 h-3 shrink-0" />
+                        </button>
+                        <button
+                            type="button"
+                            className={cn(
+                                "flex items-center justify-center px-1 py-1 rounded-lg text-[10px] font-semibold transition-all shadow-xs",
+                                isBanned
+                                    ? "bg-gray-100 dark:bg-base-200 text-gray-400 dark:text-gray-500 cursor-not-allowed border border-gray-200 dark:border-base-300"
+                                    : isApiProxyOff
+                                        ? "bg-amber-50 dark:bg-amber-900/20 text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-900/40 border border-amber-200/60 dark:border-amber-800/40 active:scale-95"
+                                        : "bg-emerald-50 dark:bg-emerald-900/20 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 border border-emerald-200/60 dark:border-emerald-800/40 active:scale-95"
+                            )}
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleChannel('api_proxy', account.proxy_disabled ? true : isApiProxyOff);
+                            }}
+                            disabled={isBanned}
+                            title={isBanned ? t('accounts.banned_tooltip', '账号已被上游封禁（违反服务条款），请提交申诉') : (isApiProxyOff ? t('accounts.toggle_api_proxy_on', 'Bật API Proxy (:8045) cho tài khoản này') : t('accounts.toggle_api_proxy_off', 'Tắt API Proxy (:8045) cho tài khoản này'))}
+                        >
+                            <Globe className="w-3 h-3 shrink-0" />
+                        </button>
+                    </div>
 
                     {/* 4. 更多 */}
                     <button
@@ -996,7 +1044,8 @@ function AccountTable({
     onViewDetails,
     onExport,
     onDelete,
-    onToggleProxy,
+    onToggleProxy: _onToggleProxy,
+    onToggleChannel,
     onReorder,
     onWarmup,
     onUpdateLabel,
@@ -1223,7 +1272,8 @@ function AccountTable({
                                     onViewDetails={() => onViewDetails(account.id)}
                                     onExport={() => onExport(account.id)}
                                     onDelete={() => onDelete(account.id)}
-                                    onToggleProxy={() => onToggleProxy(account.id)}
+                                    onToggleProxy={_onToggleProxy ? () => _onToggleProxy(account.id) : undefined}
+                                    onToggleChannel={(channel, enable) => onToggleChannel(account.id, channel, enable)}
                                     onWarmup={onWarmup ? () => onWarmup(account.id) : undefined}
                                     onUpdateLabel={onUpdateLabel ? (label: string) => onUpdateLabel(account.id, label) : undefined}
                                     onViewError={() => onViewError(account.id)}
@@ -1269,6 +1319,7 @@ function AccountTable({
                                         onExport={() => { }}
                                         onDelete={() => { }}
                                         onToggleProxy={() => { }}
+                                        onToggleChannel={() => { }}
                                         isDisabled={Boolean(activeAccount.disabled)}
                                         onViewError={() => { }}
                                     />

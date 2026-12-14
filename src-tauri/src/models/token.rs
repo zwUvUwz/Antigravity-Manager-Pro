@@ -24,6 +24,8 @@ pub struct TokenData {
     pub is_gcp_tos: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 impl TokenData {
@@ -50,11 +52,31 @@ impl TokenData {
             session_id,
             is_gcp_tos,
             id_token,
+            scope: None,
         }
     }
 
     pub fn with_oauth_client_key(mut self, oauth_client_key: Option<String>) -> Self {
         self.oauth_client_key = oauth_client_key;
         self
+    }
+
+    pub fn with_scope(mut self, scope: Option<String>) -> Self {
+        self.scope = scope
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Returns `None` if granted OAuth scopes have never been recorded yet,
+    /// `Some(true)` if the recorded scope string includes `googleapis.com/auth/aicode`,
+    /// or `Some(false)` if scopes are recorded but lack `aicode`.
+    pub fn has_aicode_scope(&self) -> Option<bool> {
+        let scope = self
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(scope.contains("googleapis.com/auth/aicode"))
     }
 }
